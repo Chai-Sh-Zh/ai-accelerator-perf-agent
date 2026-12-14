@@ -65,6 +65,10 @@ def evaluate_planning_parameters(
                 tier_c.append(
                     f"Operator {op.op_id} has invalid/unbounded shape (M={op.m_tokens}, K={op.k_dim}, N={op.n_dim})."
                 )
+            elif not op.is_mac_op and op.vector_elements <= 0 and (op.m_tokens <= 0 or op.n_dim <= 0):
+                tier_c.append(
+                    f"Non-MAC operator {op.op_id} has zero/invalid element count (vector_elements={op.vector_elements}, M={op.m_tokens}, N={op.n_dim})."
+                )
 
     if tier_c or hw is None or workload is None:
         return PlanningCheckResult(
@@ -117,17 +121,12 @@ def evaluate_planning_parameters(
     pending_by_id = {str(item.get("item_id")): item for item in hw.pending_items}
     hit_item_ids: list[str] = []
     for op in workload.operators:
-        if op.uses_tbd_engine:
-            for tid in op.tbd_item_ids:
-                if tid not in hit_item_ids:
-                    hit_item_ids.append(tid)
-            auto_id = _ENGINE_TO_PENDING_ID.get(op.engine_hint)
-            if auto_id and auto_id not in hit_item_ids:
-                hit_item_ids.append(auto_id)
-        elif op.engine_hint in _ENGINE_TO_PENDING_ID:
-            auto_id = _ENGINE_TO_PENDING_ID[op.engine_hint]
-            if auto_id not in hit_item_ids:
-                hit_item_ids.append(auto_id)
+        for tid in op.tbd_item_ids:
+            if tid not in hit_item_ids:
+                hit_item_ids.append(tid)
+        auto_id = _ENGINE_TO_PENDING_ID.get(op.engine_hint)
+        if auto_id and auto_id not in hit_item_ids:
+            hit_item_ids.append(auto_id)
 
     triggers_partial = False
     scenario_watermark = run_mode == RunMode.SCENARIO
@@ -147,10 +146,15 @@ def evaluate_planning_parameters(
             if iv_high >= iv_low and (iv_low != 0.0 or iv_high != 0.0)
             else None
         )
-        override_applied = run_mode == RunMode.SCENARIO and (override_key in overrides)
+        override_applied = (
+            run_mode == RunMode.SCENARIO
+            and (override_key in overrides)
+            and overrides[override_key] is not None
+        )
         if override_applied:
             scenario_watermark = True
-        elif run_mode == RunMode.OFFICIAL:
+        else:
+            # Both official mode AND scenario mode without explicit override MUST trigger PARTIAL
             triggers_partial = True
 
         unresolved.append(

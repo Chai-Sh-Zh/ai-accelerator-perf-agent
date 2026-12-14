@@ -55,8 +55,12 @@ ALLOWED_SOFTWARE_ACTION_TYPES = frozenset(
 # Structural / identifier tokens containing digits that are NOT quantitative claims
 _IDENTIFIER_STRIP_PATTERNS = (
     re.compile(r"\b0x[0-9a-fA-F_']+\b"),
-    re.compile(r"\b[0-9a-fA-F]{8,40}\b"),  # commit SHAs / hashes
+    # Strip commit SHAs / hex hashes ONLY when containing BOTH at least one hex letter [a-fA-F] and one digit [0-9]
+    # Pure decimal numbers (e.g. 99999999) are NEVER stripped as SHAs.
+    re.compile(r"\b(?=[0-9a-fA-F]{8,40}\b)(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{8,40}\b"),
     re.compile(r"\bev_[A-Za-z0-9_]+\b"),  # evidence IDs
+    re.compile(r"\bop_[A-Za-z0-9_]+\b"),  # operator IDs (e.g. op_01_q_proj)
+    re.compile(r"\brun_[0-9a-fA-F]+\b"),  # run IDs
     re.compile(r"\b(?:L0|L1|L2|L3|L4|G0|G1|G2|G3|S0|S1|S2|S3|M1|F1|F2|F3|F4|F5|F6|F7)\b"),
     re.compile(r"\b(?:W4A4|W4A8|W4A16|W8A8|W8A16|W16A16|FP16|BF16|FP32|INT4|INT8|INT16|MX-32|NV-16)\b", re.I),
     re.compile(r"\b(?:MDMA[0-3]|LDMA[0-1]|TAE[0-3]|VAE[0-3]|NPU-A1|MiniCPM5-15B-A2\.5B|v6-compat)\b", re.I),
@@ -68,11 +72,11 @@ _IDENTIFIER_STRIP_PATTERNS = (
     re.compile(r"(?:第\s*\d+\s*步|阶段\s*\d+[A-Z]?|\d+\s*步瀑布|\d+\s*态状态机|\d+\s*道门禁|\d+\s*个\s*Slice)"),
 )
 
-# Quantitative number extractor: captures number + optional unit/suffix
+# Quantitative number extractor: captures optional sign, decimals, scientific notation (e.g. 1e9), and unit/suffix (incl. 'c')
 _QUANT_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9_])"
-    r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
-    r"\s*(%|pp|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|K|M|B/c|B/cycle|cycles|cyc|ms|TOPS|MAC/c|MAC/B|OP/B|x|×)?"
+    r"(?<![A-Za-z0-9_.])"
+    r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    r"\s*(%|pp|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|K|M|B/c|B/cycle|cycles|cyc|ms|TOPS|MAC/c|MAC/B|OP/B|x|×|c)?"
     r"(?![A-Za-z0-9_])",
     re.I,
 )
@@ -84,6 +88,7 @@ class ExtractedNumericToken:
     value: float
     unit: str
     decimals: int
+    is_scientific: bool = False
 
 
 def extract_numeric_claims(text: str) -> list[ExtractedNumericToken]:
@@ -100,8 +105,21 @@ def extract_numeric_claims(text: str) -> list[ExtractedNumericToken]:
             val = float(num_str)
         except ValueError:
             continue
-        decimals = len(num_str.split(".")[1]) if "." in num_str else 0
-        tokens.append(ExtractedNumericToken(raw=m.group(0).strip(), value=val, unit=unit, decimals=decimals))
+        is_sci = ("e" in num_str) or ("E" in num_str)
+        if is_sci:
+            mantissa = num_str.lower().split("e", 1)[0]
+            decimals = len(mantissa.split(".")[1]) if "." in mantissa else 0
+        else:
+            decimals = len(num_str.split(".")[1]) if "." in num_str else 0
+        tokens.append(
+            ExtractedNumericToken(
+                raw=m.group(0).strip(),
+                value=val,
+                unit=unit,
+                decimals=decimals,
+                is_scientific=is_sci,
+            )
+        )
     return tokens
 
 
@@ -117,44 +135,54 @@ def _candidate_numeric_values(rec: EvidenceRecord) -> list[float]:
     return vals
 
 
-def _token_matches_evidence(tok: ExtractedNumericToken, recs: list[EvidenceRecord]) -> bool:
-    """Verify whether an extracted number matches any cited EvidenceRecord (supports Ki=1024, MiB, ±0.01pp)."""
+def _token_matches_evidence(
+    tok: ExtractedNumericToken,
+    recs: list[EvidenceRecord],
+    *,
+    clock_ghz: float = 1.0,
+) -> bool:
+    """Verify whether an extracted number strictly matches any cited EvidenceRecord (exact/half-ULP/unit-aware)."""
     unit_low = tok.unit.lower()
-    # Build scaled interpretations of the claimed number
     claimed_variants: list[tuple[float, float]] = []  # (value, abs_tolerance)
-    half_ulp = 0.5 * (10.0 ** (-tok.decimals)) + 1e-9
+    if tok.is_scientific:
+        half_ulp = max(1e-9, abs(tok.value) * (0.5 * (10.0 ** (-tok.decimals)) if tok.decimals > 0 else 1e-9))
+    else:
+        half_ulp = 0.5 * (10.0 ** (-tok.decimals)) + 1e-9
 
     if unit_low in {"%", "pp"}:
-        # Allow ±0.01 pp (half-digit rounding tolerance specified in Gate 3)
+        # Allow +-0.01 pp (half-digit rounding tolerance specified in Gate 3)
         tol = max(0.01 + 1e-9, half_ulp)
         claimed_variants.append((tok.value, tol))
-        # Also allow matching against fractional [0, 1] representation
         claimed_variants.append((tok.value / 100.0, tol / 100.0))
     elif unit_low in {"ki", "k", "kib"}:
         scale = 1024.0
-        claimed_variants.append((tok.value * scale, max(half_ulp * scale, abs(tok.value * scale) * 5e-3)))
-        claimed_variants.append((tok.value, max(half_ulp, 0.01)))
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
     elif unit_low in {"mi", "mib"}:
         scale = 1024.0 * 1024.0
-        claimed_variants.append((tok.value * scale, max(half_ulp * scale, abs(tok.value * scale) * 5e-3)))
-        claimed_variants.append((tok.value, max(half_ulp, 0.01)))
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
     elif unit_low == "gib":
         scale = float(1024**3)
-        claimed_variants.append((tok.value * scale, max(half_ulp * scale, abs(tok.value * scale) * 5e-3)))
-        claimed_variants.append((tok.value, max(half_ulp, 0.01)))
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
     elif unit_low == "gb":
         scale = 1e9
-        claimed_variants.append((tok.value * scale, max(half_ulp * scale, abs(tok.value * scale) * 5e-3)))
-        claimed_variants.append((tok.value, max(half_ulp, 0.01)))
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
     elif unit_low == "mb":
         scale = 1e6
-        claimed_variants.append((tok.value * scale, max(half_ulp * scale, abs(tok.value * scale) * 5e-3)))
-        claimed_variants.append((tok.value, max(half_ulp, 0.01)))
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
+    elif unit_low == "kb":
+        scale = 1e3
+        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
     else:
-        claimed_variants.append((tok.value, max(half_ulp, abs(tok.value) * 1e-3, 1e-6)))
-        # Also check ms <-> cycles @ 1GHz if record is in cycles or ms
-        claimed_variants.append((tok.value * 1024.0, max(half_ulp * 1024.0, 1e-3)))
+        # Strict direct match ONLY — NEVER silently multiply unitless/cycles tokens by 1024!
+        claimed_variants.append((tok.value, half_ulp + 1e-6))
 
+    ms_scale = clock_ghz * 1e6
     for rec in recs:
         for ev_val in _candidate_numeric_values(rec):
             if math.isnan(ev_val) or math.isinf(ev_val):
@@ -162,11 +190,10 @@ def _token_matches_evidence(tok: ExtractedNumericToken, recs: list[EvidenceRecor
             for c_val, tol in claimed_variants:
                 if abs(c_val - ev_val) <= tol:
                     return True
-            # If record unit is cycles and token unit is ms (at 1 GHz, 1 ms = 1e6 cycles)
             if (
                 rec.unit == "cycles"
                 and unit_low == "ms"
-                and abs(tok.value * 1e6 - ev_val) <= max(half_ulp * 1e6, abs(ev_val) * 1e-3)
+                and abs(tok.value * ms_scale - ev_val) <= (half_ulp * ms_scale + 1e-6)
             ):
                 return True
     return False
@@ -195,6 +222,12 @@ def verify_gate1_zero_llm_math(
     return GateCheckResult(gate_id="Gate1_ZeroLLMMath", passed=len(violations) == 0, violations=tuple(violations))
 
 
+_NON_MAC_TERM_RE = re.compile(
+    r"\b(?:VAE|VAEC|TRANS|RVV|SiLU|RMSNorm|Softmax|RoPE|Sigmoid)\b",
+    re.I,
+)
+
+
 def verify_gate3_narrative(
     *,
     narrative: NarrativePayload,
@@ -204,10 +237,15 @@ def verify_gate3_narrative(
     scenario_watermark: bool,
     coverage_tag: CoverageTag,
     operator_results: tuple[OperatorResult, ...] = (),
+    clock_ghz: float = 1.0,
 ) -> GateCheckResult:
     """Gate 3: Verify numeric fidelity, evidence binding, optimality claims, scenario watermark, and Scope Gate."""
     violations: list[str] = []
     non_mac_op_ids = {op.op_id for op in operator_results if not op.is_mac_op}
+    non_mac_ev_ids = {
+        eid for op in operator_results if not op.is_mac_op for eid in op.evidence_ids.values()
+    }
+    all_ops_non_mac = bool(operator_results) and all(not op.is_mac_op for op in operator_results)
 
     all_items: list[tuple[str, str, tuple[str, ...], bool, str]] = [
         (c.claim_id, c.text, c.evidence_ids, False, c.category) for c in narrative.diagnosis_claims
@@ -228,7 +266,7 @@ def verify_gate3_narrative(
         # 1. Numeric fidelity against cited evidence_ids
         if cited_recs:
             for tok in extract_numeric_claims(text):
-                if not _token_matches_evidence(tok, cited_recs):
+                if not _token_matches_evidence(tok, cited_recs, clock_ghz=clock_ghz):
                     violations.append(
                         f"Gate3[{item_id}]: ungrounded or mismatched numeric claim {tok.raw!r} "
                         f"for cited evidence {list(eids)}."
@@ -261,11 +299,22 @@ def verify_gate3_narrative(
                     )
                     break
 
-        # 5. Non-MAC numeric MAC utilization guard
+        # 5. Non-MAC numeric MAC utilization guard (triggers even without explicit op_id in text)
+        refers_non_mac = (
+            any(op_id in text for op_id in non_mac_op_ids)
+            or any(
+                (rec.evidence_id in non_mac_ev_ids)
+                or any(op_id in rec.evidence_id for op_id in non_mac_op_ids)
+                or ("non_mac_solver" in rec.source)
+                for rec in cited_recs
+            )
+            or bool(_NON_MAC_TERM_RE.search(text))
+            or all_ops_non_mac
+        )
         if (
-            non_mac_op_ids
+            (non_mac_op_ids or _NON_MAC_TERM_RE.search(text))
+            and refers_non_mac
             and re.search(r"MAC\s*(?:利用率|util)", text, re.I)
-            and any(op_id in text for op_id in non_mac_op_ids)
             and not re.search(r"\bN/A\b", text, re.I)
             and extract_numeric_claims(text)
         ):
@@ -273,19 +322,18 @@ def verify_gate3_narrative(
                 f"Gate3[{item_id}]: pure non-MAC operator must report MAC utilization as 'N/A', not numeric."
             )
 
-        # 6. Scope Gate (AD-4) for software recommendations
-        if is_rec:
-            if action_or_cat not in ALLOWED_SOFTWARE_ACTION_TYPES:
+        # 6. Scope Gate (AD-4): enforced on BOTH diagnosis_claims AND recommendations
+        if is_rec and action_or_cat not in ALLOWED_SOFTWARE_ACTION_TYPES:
+            violations.append(
+                f"Gate3[{item_id}]: recommendation action_type {action_or_cat!r} violates Scope Gate "
+                f"(allowed: {sorted(ALLOWED_SOFTWARE_ACTION_TYPES)})."
+            )
+        for pat in _SCOPE_GATE_FORBIDDEN_PATTERNS:
+            if pat.search(text):
                 violations.append(
-                    f"Gate3[{item_id}]: recommendation action_type {action_or_cat!r} violates Scope Gate "
-                    f"(allowed: {sorted(ALLOWED_SOFTWARE_ACTION_TYPES)})."
+                    f"Gate3[{item_id}]: narrative violates Scope Gate (hardware expansion / PPA-E / Pareto forbidden)."
                 )
-            for pat in _SCOPE_GATE_FORBIDDEN_PATTERNS:
-                if pat.search(text):
-                    violations.append(
-                        f"Gate3[{item_id}]: recommendation violates Scope Gate (hardware expansion / PPA-E / Pareto forbidden)."
-                    )
-                    break
+                break
 
     return GateCheckResult(
         gate_id="Gate3_NarrativeAndOptimality",

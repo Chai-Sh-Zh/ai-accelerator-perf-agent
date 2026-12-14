@@ -196,6 +196,7 @@ class HardwarePerformanceIR:
     esu_spec: EsuSpec
     address_map_regions: dict[str, dict[str, int]] = field(default_factory=dict)
     pending_items: tuple[dict[str, object], ...] = ()
+    reference_only: bool = False
 
     @property
     def active_eta_l1(self) -> float:

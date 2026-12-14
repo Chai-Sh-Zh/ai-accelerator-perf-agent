@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,7 +13,21 @@ from pathlib import Path
 from perf_agent.cli import main as cli_main
 from perf_agent.ir.base import sha256_bytes
 
-LIVE_HW_CFG = Path("/home/chaishuangzhi/workspace_arch_model/hw_cfg_gerrit_work")
+
+def _discover_live_hw_cfg() -> Path | None:
+    env_dir = os.environ.get("PERF_AGENT_HW_CFG_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        return p if p.exists() else None
+    repo_parent = Path(__file__).resolve().parents[2]
+    if repo_parent.is_dir():
+        for cand in sorted(repo_parent.iterdir()):
+            if cand.is_dir() and (cand / "hardware_spec.h").exists() and (cand / "tools" / "check.sh").exists():
+                return cand
+    return None
+
+
+LIVE_HW_CFG = _discover_live_hw_cfg()
 
 
 class TestE2ECliAndReproducibility(unittest.TestCase):
@@ -144,7 +159,7 @@ class TestE2ECliAndReproducibility(unittest.TestCase):
             self.assertAlmostEqual(resp["total_cycles"], 284160.0, places=4)
             self.assertAlmostEqual(resp["eta_eff_pct"], 92.2523, places=3)
 
-        if LIVE_HW_CFG.exists():
+        if LIVE_HW_CFG is not None and LIVE_HW_CFG.exists():
             buf_v = io.StringIO()
             with redirect_stdout(buf_v):
                 rc_v = cli_main(["verify-hw-cfg", "--hw-cfg-dir", str(LIVE_HW_CFG), "--run-check-sh"])

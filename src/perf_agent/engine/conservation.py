@@ -140,6 +140,33 @@ class ConservationValidator:
                     f"{res.op_id}:DDR_reconcile({ddr_l3:.2f}!={expected_ddr:.2f})"
                 )
 
+            # L1 and L0 physical-to-link byte conservation checks (Section 4.4 / P0-3)
+            l1_rd = sum(led.l3_phys_mem_rd_bytes.get("L1", {}).values())
+            l1_wr = sum(led.l3_phys_mem_wr_bytes.get("L1", {}).values())
+            l1_l3 = l1_rd + l1_wr
+            l1_l4 = led.l4_link_bytes.get("L1", 0.0)
+            if abs(l1_l3 - l1_l4) > max(1.0, l1_l3) * EPS_REL:
+                traffic_violations.append(f"{res.op_id}:L3_L1({l1_l3:.2f})!=L4_L1({l1_l4:.2f})")
+
+            l0_wr_map = led.l3_phys_mem_wr_bytes.get("L0", {})
+            l0_rd_map = led.l3_phys_mem_rd_bytes.get("L0", {})
+            l0_wr = sum(l0_wr_map.values())
+            l0_l4 = led.l4_link_bytes.get("L1_to_L0", 0.0)
+            if abs(l0_wr - l0_l4) > max(1.0, l0_wr) * EPS_REL:
+                traffic_violations.append(f"{res.op_id}:L3_L0_wr({l0_wr:.2f})!=L4_L1_to_L0({l0_l4:.2f})")
+            if abs(l0_rd_map.get("Wgt", 0.0) - l0_wr_map.get("Wgt", 0.0)) > max(1.0, l0_wr_map.get("Wgt", 0.0)) * EPS_REL:
+                traffic_violations.append(
+                    f"{res.op_id}:L0_Wgt_rd({l0_rd_map.get('Wgt', 0.0):.2f})!=wr({l0_wr_map.get('Wgt', 0.0):.2f})"
+                )
+            # Ensure L0 Wgt does not double-count L0 Act when MAC op has positive Act
+            if res.is_mac_op and l0_wr_map.get("Wgt", 0.0) > 0.0:
+                l1_rd_wgt = led.l3_phys_mem_rd_bytes.get("L1", {}).get("Wgt", 0.0)
+                slices = hw.configured_spec.num_slices
+                if abs(l0_wr_map["Wgt"] - l1_rd_wgt * slices) > max(1.0, l0_wr_map["Wgt"]) * EPS_REL:
+                    traffic_violations.append(
+                        f"{res.op_id}:L0_Wgt({l0_wr_map['Wgt']:.2f})!=L1_rd_Wgt*slices({l1_rd_wgt * slices:.2f})"
+                    )
+
         c3_ok = (len(cap_violations) == 0) and (len(traffic_violations) == 0)
         c3_status = (
             "PASS"

@@ -120,6 +120,9 @@ def _solve_linear_v6_compat(
     om: OperatorMapping,
     hw: HardwarePerformanceIR,
     registry: EvidenceRegistry,
+    *,
+    is_external_input: bool = True,
+    is_external_output: bool = True,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Exact reproduction of prefill_linear_mac_utilization_v6.html (0.00% regression target)."""
     cfg = hw.configured_spec
@@ -223,7 +226,7 @@ def _solve_linear_v6_compat(
         l4_link_bytes={
             "DDR": ddr_tot,
             "L1": 2.0 * (act_bytes + ddr_wgt_rd + ddr_out_wr),
-            "L1_to_L0": per_act * slices + ddr_wgt_rd * (slices if om.mdma_broadcast else 1),
+            "L1_to_L0": per_act * slices + ddr_wgt_rd * slices,
             "Online_FIFO": 0.0,
         },
     )
@@ -312,12 +315,17 @@ def _solve_linear_v6_compat(
             "ddr_avg_bw": ev_bw.evidence_id,
         },
     )
+    mandatory_ddr_v6 = (
+        (act_bytes if is_external_input else 0.0)
+        + ddr_wgt_rd
+        + (ddr_out_wr if is_external_output else 0.0)
+    )
     res_work = {
         "compute_cycles": t_tae,
         "ddr_bytes": ddr_tot,
         "l1_bytes": 2.0 * (act_bytes + ddr_wgt_rd + ddr_out_wr),
         "l0_mdma_bytes": per_act + ddr_wgt_rd,
-        "mandatory_ddr_bytes": ddr_tot,
+        "mandatory_ddr_bytes": mandatory_ddr_v6,
     }
     wf_parts = {
         "t1": t_tae,
@@ -337,18 +345,35 @@ def _solve_linear_physics_strict(
     mapping: MappingIR,
     registry: EvidenceRegistry,
     *,
+    run_mode: RunMode = RunMode.OFFICIAL,
+    assumption_overrides: dict[str, object] | None = None,
     input_residency: ResidencyState = ResidencyState.MATERIALIZED_DDR,
     output_residency: ResidencyState = ResidencyState.MATERIALIZED_DDR,
+    is_external_input: bool = True,
+    is_external_output: bool = True,
+    _mac_core_override: float | None = None,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """First-principles physics-strict nested L1/L0 3-stage pipeline solver (Section 4.3)."""
     cfg = hw.configured_spec
     slices = cfg.num_slices
-    if op.engine_hint == EngineType.DVE:
-        mac_core = float(cfg.dve_peak_macs_per_cycle)
-        mac_core_tae = float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format))
+    overrides = assumption_overrides or {}
+    is_dve = op.engine_hint == EngineType.DVE or ("TBD-DVE-SPEC" in op.tbd_item_ids)
+    dve_overridden = (
+        is_dve
+        and run_mode == RunMode.SCENARIO
+        and "dve_peak_macs_per_cycle" in overrides
+        and overrides["dve_peak_macs_per_cycle"] is not None
+    )
+
+    mac_core_tae = float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format))
+    if _mac_core_override is not None:
+        mac_core = float(_mac_core_override)
+    elif dve_overridden:
+        mac_core = float(overrides["dve_peak_macs_per_cycle"])  # type: ignore[arg-type]
+    elif is_dve:
+        mac_core = float(cfg.dve_peak_macs_per_cycle)  # conservative lower throughput bound 512 MAC/cycle
     else:
-        mac_core = float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format))
-        mac_core_tae = mac_core
+        mac_core = mac_core_tae
 
     ddr_bw_eff = hw.active_ddr_bw_eff
     eta_l1 = 1.0 if (mapping.ideal_overhead_ref or not mapping.enable_l1_efficiency) else hw.active_eta_l1
@@ -412,9 +437,14 @@ def _solve_linear_physics_strict(
     total_k_split_cycles = 0.0
     total_ddr_rd = 0.0
     total_ddr_wr = 0.0
-    total_l1_rd = 0.0
-    total_l1_wr = 0.0
-    total_l0_mdma = 0.0
+    total_l1_rd_act = 0.0
+    total_l1_rd_wgt = 0.0
+    total_l1_rd_out = 0.0
+    total_l1_wr_act = 0.0
+    total_l1_wr_wgt = 0.0
+    total_l1_wr_out = 0.0
+    total_l0_mdma_act = 0.0
+    total_l0_mdma_wgt = 0.0
     min_ddr_sust_bw = ddr_bw_eff
     first_l1_margin = math.inf
     first_l0_margin = math.inf
@@ -430,6 +460,7 @@ def _solve_linear_physics_strict(
         for kp in range(k_passes):
             k_cur = min(k_tile, k_total - kp * k_tile)
             total_padded_macs += s_padded * k_cur * n_total
+            is_last_k_pass = kp == k_passes - 1
 
             act_bytes_pass = float(s_cur * k_cur) * b_a
             per_slice_act_bytes = float(per_slice_tokens * k_cur) * b_a
@@ -439,7 +470,8 @@ def _solve_linear_physics_strict(
             wgt00_l0_bytes = float(k_cur * first_n0) * b_w
 
             # Prologue: Act_0 + Wgt_0 from DDR, Act_0 + Wgt_{0,0} L1->L0
-            pro_ddr_bytes = (act_bytes_pass if act_from_ddr else 0.0) + wgt0_ddr_bytes
+            pro_act_ddr = act_bytes_pass if act_from_ddr else 0.0
+            pro_ddr_bytes = pro_act_ddr + wgt0_ddr_bytes
             cold_reason = op.cold_fetch_reason if (sp == 0 and kp == 0) else ColdFetchReason.NONE
             pro_ddr_res = compute_littles_law_ddr_cycles(
                 b_tile_ddr=pro_ddr_bytes,
@@ -462,9 +494,12 @@ def _solve_linear_physics_strict(
             total_t_pro_no_lat += t_pro_ddr_nolat + t_pro_l1_l0
 
             total_ddr_rd += pro_ddr_bytes
-            total_l1_wr += pro_ddr_bytes
-            total_l1_rd += act_bytes_pass + wgt00_l0_bytes
-            total_l0_mdma += per_slice_act_bytes + wgt00_l0_bytes
+            total_l1_wr_act += pro_act_ddr
+            total_l1_wr_wgt += wgt0_ddr_bytes
+            total_l1_rd_act += act_bytes_pass
+            total_l1_rd_wgt += wgt00_l0_bytes
+            total_l0_mdma_act += per_slice_act_bytes
+            total_l0_mdma_wgt += wgt00_l0_bytes
 
             # Steady-state L1 outer tiles & L0 inner subtiles
             for i, w_n1 in enumerate(l1_widths):
@@ -485,13 +520,16 @@ def _solve_linear_physics_strict(
                         wgt_next_bytes = float(k_cur * next_n0) * b_w
                         t_mdma_sub = wgt_next_bytes / mdma_bw_per_slice
                         b_mdma_rd_tile += wgt_next_bytes
-                        total_l0_mdma += wgt_next_bytes
+                        total_l0_mdma_wgt += wgt_next_bytes
                     else:
                         t_mdma_sub = 0.0
 
-                    # Shadow PSUM drain of previous subtile (global first subtile has no drain)
-                    if not (i == 0 and j == 0):
-                        prev_n0 = l0_widths[j - 1] if j > 0 else min(l1_widths[i - 1], n0_cfg)
+                    # Shadow PSUM drain of previous subtile on final K-pass (global first subtile has no drain)
+                    if is_last_k_pass and not (i == 0 and j == 0):
+                        if j > 0:
+                            prev_n0 = l0_widths[j - 1]
+                        else:
+                            prev_n0 = (l1_widths[i - 1] % n0_cfg) or min(l1_widths[i - 1], n0_cfg)
                         out_prev_bytes = float(s_cur * prev_n0) * b_o
                         b_odma_wr_tile += out_prev_bytes
                         if om.online_fifo_fusion.enabled:
@@ -513,7 +551,7 @@ def _solve_linear_physics_strict(
                 b_ddr_rd_next = float(k_cur * l1_widths[i + 1]) * b_w if i + 1 < l1_tiles else 0.0
                 b_ddr_wr_prev = (
                     float(s_cur * l1_widths[i - 1]) * b_o
-                    if (i > 0 and out_to_ddr and kp == k_passes - 1)
+                    if (i > 0 and out_to_ddr and is_last_k_pass)
                     else 0.0
                 )
                 b_tile_ddr = b_ddr_rd_next + b_ddr_wr_prev
@@ -521,8 +559,10 @@ def _solve_linear_physics_strict(
 
                 total_ddr_rd += b_ddr_rd_next
                 total_ddr_wr += b_ddr_wr_prev
-                total_l1_wr += b_ddr_rd_next + b_odma_wr_tile
-                total_l1_rd += b_mdma_rd_tile + b_ddr_wr_prev
+                total_l1_wr_wgt += b_ddr_rd_next
+                total_l1_wr_out += b_odma_wr_tile
+                total_l1_rd_wgt += b_mdma_rd_tile
+                total_l1_rd_out += b_ddr_wr_prev
 
                 # Steady prefetch is streaming -> dependent_cold_fetch = False unless indirect deref
                 steady_cold = (
@@ -562,23 +602,41 @@ def _solve_linear_physics_strict(
             if kp + 1 < k_passes:
                 total_k_split_cycles += t_k_split_drain
 
-            # Epilogue: write back last L1 Output tile on final K-pass
-            if kp == k_passes - 1 and out_to_ddr:
-                last_out_bytes = float(s_cur * l1_widths[-1]) * b_o
-                epi_ddr_res = compute_littles_law_ddr_cycles(
-                    b_tile_ddr=last_out_bytes,
-                    bw_ddr_eff=ddr_bw_eff,
-                    l_ddr=l_ddr,
-                    b_req=b_req,
-                    n_outstanding=n_out,
-                    cold_fetch_reason=ColdFetchReason.NONE,
-                    enable_latency=enable_ddr_lat,
-                )
-                min_ddr_sust_bw = min(min_ddr_sust_bw, epi_ddr_res.bw_ddr_sustained)
-                total_t_epi += epi_ddr_res.t_ddr_bus_cycles
-                total_t_epi_no_lat += last_out_bytes / ddr_bw_eff
-                total_ddr_wr += last_out_bytes
-                total_l1_rd += last_out_bytes
+            # Epilogue on final K-pass: T_drain(Out_last_sub) + T_DDR(Out_last_L1)
+            if is_last_k_pass:
+                last_sub_n0 = (l1_widths[-1] % n0_cfg) or min(l1_widths[-1], n0_cfg)
+                last_sub_out_bytes = float(s_cur * last_sub_n0) * b_o
+                total_l1_wr_out += last_sub_out_bytes
+
+                if om.online_fifo_fusion.enabled:
+                    t_drain_last = last_sub_out_bytes / float(cfg.online_fifo.link_bw_bytes_per_cycle)
+                elif not mapping.ideal_overhead_ref:
+                    t_drain_last = last_sub_out_bytes / l1_bw_eff if l1_bw_eff > 0 else 0.0
+                else:
+                    t_drain_last = 0.0
+                total_t_epi += t_drain_last
+                total_t_epi_no_lat += t_drain_last
+
+                if out_to_ddr:
+                    last_out_bytes = float(s_cur * l1_widths[-1]) * b_o
+                    epi_ddr_res = compute_littles_law_ddr_cycles(
+                        b_tile_ddr=last_out_bytes,
+                        bw_ddr_eff=ddr_bw_eff,
+                        l_ddr=l_ddr,
+                        b_req=b_req,
+                        n_outstanding=n_out,
+                        cold_fetch_reason=ColdFetchReason.NONE,
+                        enable_latency=enable_ddr_lat,
+                    )
+                    min_ddr_sust_bw = min(min_ddr_sust_bw, epi_ddr_res.bw_ddr_sustained)
+                    total_t_epi += epi_ddr_res.t_ddr_bus_cycles
+                    total_t_epi_no_lat += last_out_bytes / ddr_bw_eff
+                    total_ddr_wr += last_out_bytes
+                    total_l1_rd_out += last_out_bytes
+
+    total_l1_rd = total_l1_rd_act + total_l1_rd_wgt + total_l1_rd_out
+    total_l1_wr = total_l1_wr_act + total_l1_wr_wgt + total_l1_wr_out
+    total_l0_mdma = total_l0_mdma_act + total_l0_mdma_wgt
 
     # Per-op startup + teardown counted ONCE per operator (Section 4.3)
     total_t_pro += t_op_startup
@@ -662,6 +720,9 @@ def _solve_linear_physics_strict(
     act_fused_elim = 0.0 if act_from_ddr else logical_act
     out_fused_elim = 0.0 if out_to_ddr else logical_out
 
+    l0_act_total = logical_act
+    l0_wgt_total = total_l0_mdma_wgt * slices
+
     ledger = ThreeLevelTrafficLedger(
         l1_logical_bytes={
             "Act": logical_act,
@@ -676,13 +737,13 @@ def _solve_linear_physics_strict(
                 "Wgt": float(s_passes * k_total * n_total) * b_w,
                 "Out": 0.0,
             },
-            "L1": {"Act": logical_act, "Wgt": total_l1_rd - logical_act - total_ddr_wr, "Out": total_ddr_wr},
-            "L0": {"Act": logical_act, "Wgt": total_l0_mdma * slices, "Out": 0.0},
+            "L1": {"Act": total_l1_rd_act, "Wgt": total_l1_rd_wgt, "Out": total_l1_rd_out},
+            "L0": {"Act": l0_act_total, "Wgt": l0_wgt_total, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
             "DDR": {"Act": 0.0, "Wgt": 0.0, "Out": total_ddr_wr},
-            "L1": {"Act": logical_act if act_from_ddr else 0.0, "Wgt": total_ddr_rd - (logical_act if act_from_ddr else 0.0), "Out": logical_out},
-            "L0": {"Act": logical_act, "Wgt": total_l0_mdma * slices, "Out": 0.0},
+            "L1": {"Act": total_l1_wr_act, "Wgt": total_l1_wr_wgt, "Out": total_l1_wr_out},
+            "L0": {"Act": l0_act_total, "Wgt": l0_wgt_total, "Out": 0.0},
         },
         l3_reconciliation_terms={
             "DDR": {
@@ -696,10 +757,35 @@ def _solve_linear_physics_strict(
         l4_link_bytes={
             "DDR": ddr_total_bytes,
             "L1": l1_total_bytes,
-            "L1_to_L0": total_l0_mdma * (slices if om.mdma_broadcast else 1),
+            "L1_to_L0": l0_act_total + l0_wgt_total,
             "Online_FIFO": logical_out if om.online_fifo_fusion.enabled else 0.0,
         },
     )
+
+    # DVE TBD-DVE-SPEC interval bound ([512, 576] MAC/cycle) when not scenario-overridden
+    t_interval: IntervalBound | None = None
+    if is_dve and not dve_overridden and _mac_core_override is None:
+        opt_res, _, _ = _solve_linear_physics_strict(
+            op,
+            om,
+            hw,
+            mapping,
+            EvidenceRegistry(),
+            run_mode=run_mode,
+            assumption_overrides=assumption_overrides,
+            input_residency=input_residency,
+            output_residency=output_residency,
+            is_external_input=is_external_input,
+            is_external_output=is_external_output,
+            _mac_core_override=576.0,
+        )
+        t_interval = IntervalBound(
+            low=min(opt_res.t_total, t_total),
+            high=max(opt_res.t_total, t_total),
+            nominal=t_total,
+            unit="cycles",
+            parameter="dve_peak_macs_per_cycle",
+        )
 
     cov = (
         CoverageTag.REF_ALIGNED_ONLY
@@ -708,15 +794,21 @@ def _solve_linear_physics_strict(
         if hw.measured_effective.calibration_version is None
         else hw.measured_effective.coverage_tag
     )
+    ev_type_tot = (
+        EvidenceType.TBD
+        if t_interval is not None
+        else (EvidenceType.ASSUMED if dve_overridden else EvidenceType.ANALYTICAL_DERIVATION)
+    )
     ev_tot = registry.register(
         namespace=op.op_id,
         metric_name="total_cycles",
         value=t_total,
         unit="cycles",
-        evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+        evidence_type=ev_type_tot,
         source="tile_pipeline:physics-strict",
         formula="T_pro + sum_i T_L1_steady(i) + T_epi",
         coverage_tag=cov,
+        interval=t_interval,
     )
     ev_tae = registry.register(
         namespace=op.op_id,
@@ -783,6 +875,7 @@ def _solve_linear_physics_strict(
         traffic_ledger=ledger,
         primary_bottleneck=bottleneck,
         coverage_tag=cov,
+        t_total_interval=t_interval,
         evidence_ids={
             "total_cycles": ev_tot.evidence_id,
             "tae_useful_cycles": ev_tae.evidence_id,
@@ -792,10 +885,11 @@ def _solve_linear_physics_strict(
         },
     )
 
+    # Mapping-independent mandatory external DDR traffic (external graph inputs + unique weights + external outputs)
     mandatory_ddr = (
-        (logical_act if act_from_ddr else 0.0)
+        (logical_act if is_external_input else 0.0)
         + float(k_total * n_total) * b_w
-        + (logical_out if out_to_ddr else 0.0)
+        + (logical_out if is_external_output else 0.0)
     )
     res_work = {
         "compute_cycles": t_useful,
@@ -825,6 +919,8 @@ def _solve_non_mac_op(
     *,
     input_residency: ResidencyState,
     output_residency: ResidencyState,
+    is_external_input: bool = True,
+    is_external_output: bool = True,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
@@ -842,14 +938,18 @@ def _solve_non_mac_op(
         # Nonlinear transcendental ops (silu/sigmoid/rmsnorm/rope) take ~4 vector instructions per element
         ops_per_elem = 4.0 if op.op_type in {"silu", "sigmoid", "rmsnorm", "rope", "softmax"} else 1.0
         vec_ops = elems * ops_per_elem
-        if run_mode == RunMode.SCENARIO and "vae_elem_per_cycle_per_slice" in assumption_overrides:
+        if (
+            run_mode == RunMode.SCENARIO
+            and "vae_elem_per_cycle_per_slice" in assumption_overrides
+            and assumption_overrides["vae_elem_per_cycle_per_slice"] is not None
+        ):
             rate = float(assumption_overrides["vae_elem_per_cycle_per_slice"]) * slices  # type: ignore[arg-type]
             t_comp = vec_ops / rate
         else:
             t_low = vec_ops / (64.0 * slices)
             t_high = vec_ops / (32.0 * slices)
-            t_comp = t_high if run_mode == RunMode.OFFICIAL else (0.5 * (t_low + t_high))
-            if op.uses_tbd_engine and run_mode == RunMode.OFFICIAL:
+            t_comp = t_high
+            if op.uses_tbd_engine:
                 t_interval = IntervalBound(
                     low=max(t_low, ddr_tot / hw.active_ddr_bw_eff),
                     high=max(t_high, ddr_tot / hw.active_ddr_bw_eff),
@@ -860,14 +960,18 @@ def _solve_non_mac_op(
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 64.0 * slices
     elif op.engine_hint == EngineType.TRANS:
-        if run_mode == RunMode.SCENARIO and "trans_l1_bw_bytes" in assumption_overrides:
+        if (
+            run_mode == RunMode.SCENARIO
+            and "trans_l1_bw_bytes" in assumption_overrides
+            and assumption_overrides["trans_l1_bw_bytes"] is not None
+        ):
             bw = float(assumption_overrides["trans_l1_bw_bytes"])  # type: ignore[arg-type]
             t_comp = (in_bytes + out_bytes) / bw
         else:
             t_low = (in_bytes + out_bytes) / 128.0
             t_high = (in_bytes + out_bytes) / 32.0
             t_comp = t_high
-            if op.uses_tbd_engine and run_mode == RunMode.OFFICIAL:
+            if op.uses_tbd_engine:
                 t_interval = IntervalBound(
                     low=t_low, high=t_high, nominal=t_comp, unit="cycles", parameter="trans_l1_bw_bytes"
                 )
@@ -875,12 +979,16 @@ def _solve_non_mac_op(
         peak_rate = 128.0
     else:
         # RVV fallback
-        if run_mode == RunMode.SCENARIO and "rvv_fallback_cycles" in assumption_overrides:
+        if (
+            run_mode == RunMode.SCENARIO
+            and "rvv_fallback_cycles" in assumption_overrides
+            and assumption_overrides["rvv_fallback_cycles"] is not None
+        ):
             t_comp = float(assumption_overrides["rvv_fallback_cycles"])  # type: ignore[arg-type]
         else:
             t_low, t_high = 256.0, 4096.0
             t_comp = t_high
-            if op.uses_tbd_engine and run_mode == RunMode.OFFICIAL:
+            if op.uses_tbd_engine:
                 t_interval = IntervalBound(
                     low=t_low, high=t_high, nominal=t_comp, unit="cycles", parameter="rvv_fallback_cycles"
                 )
@@ -982,12 +1090,13 @@ def _solve_non_mac_op(
         t_total_interval=t_interval,
         evidence_ids={"total_cycles": ev_tot.evidence_id},
     )
+    mandatory_ddr_non_mac = (in_bytes if is_external_input else 0.0) + (out_bytes if is_external_output else 0.0)
     res_work = {
         "compute_cycles": elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         "ddr_bytes": ddr_tot,
-        "l1_bytes": in_bytes + out_bytes,
+        "l1_bytes": in_bytes + out_bytes + ddr_rd + ddr_wr,
         "l0_mdma_bytes": 0.0,
-        "mandatory_ddr_bytes": ddr_tot,
+        "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }
     wf_parts = {"t1": 0.0, "t2": 0.0, "t3": 0.0, "t4": 0.0, "t5": 0.0, "t6": t_total}
     return op_res, res_work, wf_parts
@@ -1005,6 +1114,8 @@ def solve_workload(
     """Solve all operators in a WorkloadIR and assemble aggregate metrics, lower bounds, and waterfall components."""
     in_edge_map = {e.dst_op: e.residency_state for e in workload.edges}
     out_edge_map = {e.src_op: e.residency_state for e in workload.edges}
+    dst_ops = {e.dst_op for e in workload.edges}
+    src_ops = {e.src_op for e in workload.edges}
 
     op_results: list[OperatorResult] = []
     per_op_work: dict[str, dict[str, float]] = {}
@@ -1023,9 +1134,18 @@ def solve_workload(
         om = mapping.mapping_for(op.op_id)
         in_res = in_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
         out_res = out_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
+        is_ext_in = op.op_id not in dst_ops
+        is_ext_out = op.op_id not in src_ops
 
         if op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
-            res, work, wf = _solve_linear_v6_compat(op, om, hw, registry)
+            res, work, wf = _solve_linear_v6_compat(
+                op,
+                om,
+                hw,
+                registry,
+                is_external_input=is_ext_in,
+                is_external_output=is_ext_out,
+            )
         elif op.is_mac_op:
             res, work, wf = _solve_linear_physics_strict(
                 op,
@@ -1033,8 +1153,12 @@ def solve_workload(
                 hw,
                 mapping,
                 registry,
+                run_mode=run_mode,
+                assumption_overrides=assumption_overrides,
                 input_residency=in_res,
                 output_residency=out_res,
+                is_external_input=is_ext_in,
+                is_external_output=is_ext_out,
             )
         else:
             res, work, wf = _solve_non_mac_op(
@@ -1046,6 +1170,8 @@ def solve_workload(
                 registry,
                 input_residency=in_res,
                 output_residency=out_res,
+                is_external_input=is_ext_in,
+                is_external_output=is_ext_out,
             )
 
         op_results.append(res)
@@ -1077,6 +1203,7 @@ def solve_workload(
         hw=hw,
         mapping=mapping,
         per_op_resource_work=per_op_work,
+        assumption_overrides=assumption_overrides if run_mode == RunMode.SCENARIO else None,
     )
 
     # Mixed-precision precision-normalized aggregate MAC utilization (Section 4.4)

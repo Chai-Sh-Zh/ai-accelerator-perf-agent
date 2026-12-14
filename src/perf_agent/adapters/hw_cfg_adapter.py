@@ -370,9 +370,17 @@ def parse_hw_cfg_directory(
     # Mirror every static_assert from hardware_spec.h and hardware_spec_0x0001_0001.h
     _verify_static_asserts(default_hw_id, hw_id, num_slices, memory, tae, hsu_enum, regions)
 
+    # Machine-independent logical source identifier (never leak local absolute filesystem paths into IRs)
+    if (root / ".git").exists():
+        logical_source = f"git:ai_soc/hw_cfg@{commit_sha}"
+    elif root.resolve() == _default_snapshot_dir().resolve():
+        logical_source = f"bundled:configs/hw_cfg_snapshot@{commit_sha}"
+    else:
+        logical_source = f"snapshot:hw_cfg@{commit_sha}"
+
     return {
         "commit_sha": commit_sha,
-        "source_path": str(root),
+        "source_path": logical_source,
         "files_sha256": file_hashes,
         "default_hardware_id": default_hw_id,
         "num_slices": num_slices,
@@ -475,7 +483,10 @@ def load_hardware_performance_ir(
 
     mem = parsed["memory"]
     tae = parsed["tae"]
-    num_slices = int(parsed["num_slices"])
+    is_ref_only = bool(overlay.get("reference_only", False))
+    num_slices = int(overlay["num_slices_per_core"]) if (is_ref_only and "num_slices_per_core" in overlay) else int(parsed["num_slices"])
+    display_name = str(overlay["display_name"]) if (is_ref_only and "display_name" in overlay) else str(parsed["info"]["name"])
+    hw_id_val = int(str(overlay["hardware_id"]), 0) if (is_ref_only and "hardware_id" in overlay) else int(parsed["info"]["hardware_id"])
     clock_ghz = float(overlay.get("clock_ghz", 1.0))
 
     tae_peaks = {
@@ -523,8 +534,8 @@ def load_hardware_performance_ir(
     )
 
     configured_spec = ConfiguredSpecTrack(
-        hardware_id=int(parsed["info"]["hardware_id"]),
-        hardware_name=str(parsed["info"]["name"]),
+        hardware_id=hw_id_val,
+        hardware_name=display_name,
         version=tuple(parsed["info"]["version"]),
         num_slices=num_slices,
         clock_ghz=clock_ghz,
@@ -534,7 +545,7 @@ def load_hardware_performance_ir(
         l0_bank_size_bytes=int(mem["l0_bank_size_bytes"]),
         l0_bank_num=int(mem["l0_bank_num"]),
         l0_alignment_size_bytes=int(mem["l0_alignment_size_bytes"]),
-        l0_base_addr=tuple(mem["l0_base_addr"]),
+        l0_base_addr=tuple(mem["l0_base_addr"][:num_slices]),
         l0_scale_buffer_size_bytes=scale_total,
         l0_scale_buffer_address=int(mem["l0_scale_buffer_address"]),
         l0_scale_act_slot_bytes=scale_total // 2,
@@ -624,7 +635,7 @@ def load_hardware_performance_ir(
 
     return HardwarePerformanceIR(
         profile_id=str(overlay.get("profile_id", profile_id)),
-        display_name=str(parsed["info"]["name"]),
+        display_name=display_name,
         deployment_status=DeploymentStatus(str(overlay.get("deployment_status", "CONFIRMED"))),
         evidence_type=EvidenceType(str(overlay.get("evidence_type", "SPEC"))),
         hw_cfg_commit_sha=str(parsed["commit_sha"]),
@@ -639,6 +650,7 @@ def load_hardware_performance_ir(
         esu_spec=esu_spec,
         address_map_regions=dict(parsed["address_map_regions"]),
         pending_items=pending_items,
+        reference_only=is_ref_only,
     )
 
 

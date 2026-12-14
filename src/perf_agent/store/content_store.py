@@ -55,8 +55,8 @@ class ContentAddressedStore:
     def compute_cache_key(
         self,
         *,
-        workload: WorkloadIR,
-        hw: HardwarePerformanceIR,
+        workload: WorkloadIR | None,
+        hw: HardwarePerformanceIR | None,
         mapping: MappingIR,
         run_mode: str,
         assumption_overrides: dict[str, object],
@@ -65,10 +65,10 @@ class ContentAddressedStore:
             {
                 "schema_version": self.SCHEMA_VERSION,
                 "workload": workload,
-                "hw_profile_id": hw.profile_id,
-                "hw_cfg_commit_sha": hw.hw_cfg_commit_sha,
-                "hw_cfg_files_sha256": hw.hw_cfg_files_sha256,
-                "calibration_version": hw.measured_effective.calibration_version,
+                "hw_profile_id": hw.profile_id if hw is not None else None,
+                "hw_cfg_commit_sha": hw.hw_cfg_commit_sha if hw is not None else None,
+                "hw_cfg_files_sha256": hw.hw_cfg_files_sha256 if hw is not None else {},
+                "calibration_version": hw.measured_effective.calibration_version if hw is not None else None,
                 "mapping": mapping,
                 "run_mode": run_mode,
                 "assumption_overrides": assumption_overrides,
@@ -94,8 +94,8 @@ class ContentAddressedStore:
         self,
         *,
         cache_key: str,
-        workload: WorkloadIR,
-        hw: HardwarePerformanceIR,
+        workload: WorkloadIR | None,
+        hw: HardwarePerformanceIR | None,
         mapping: MappingIR,
         result: ResultEvidenceIR,
         summary_md: str,
@@ -109,16 +109,24 @@ class ContentAddressedStore:
         run_dir = Path(output_dir) if output_dir is not None else (self.store_root / "runs" / result.run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
 
+        hw_profile_id = hw.profile_id if hw is not None else "missing_hardware"
+        hw_commit_sha = hw.hw_cfg_commit_sha if hw is not None else "missing"
+        hw_files_sha = dict(hw.hw_cfg_files_sha256) if hw is not None else {}
+        cal_ver = hw.measured_effective.calibration_version if hw is not None else None
+        wl_id = workload.workload_id if workload is not None else "missing_workload"
+        wl_source_id = workload.source_id if workload is not None else "missing"
+        wl_config_hash = workload.config_hash if workload is not None else "missing"
+
         evidence_manifest = {
             "run_id": result.run_id,
-            "hw_cfg_commit_sha": hw.hw_cfg_commit_sha,
+            "hw_cfg_commit_sha": hw_commit_sha,
             "evidence_count": len(result.evidence_records),
             "records": result.evidence_records,
         }
 
         payloads: dict[str, bytes] = {
-            "workload_ir.json": canonical_json(workload).encode("utf-8"),
-            "hardware_performance_ir.json": canonical_json(hw).encode("utf-8"),
+            "workload_ir.json": canonical_json(workload if workload is not None else {"missing": True}).encode("utf-8"),
+            "hardware_performance_ir.json": canonical_json(hw if hw is not None else {"missing": True}).encode("utf-8"),
             "mapping_ir.json": canonical_json(mapping).encode("utf-8"),
             "result_evidence_ir.json": canonical_json(result).encode("utf-8"),
             "evidence_manifest.json": canonical_json(evidence_manifest).encode("utf-8"),
@@ -155,12 +163,12 @@ class ContentAddressedStore:
             solver_mode=result.solver_mode,
             result_verdict=result.result_verdict,
             scenario_watermark=result.scenario_watermark,
-            hw_profile_id=hw.profile_id,
-            hw_cfg_commit_sha=hw.hw_cfg_commit_sha,
-            hw_cfg_files_sha256=dict(hw.hw_cfg_files_sha256),
-            calibration_version=hw.measured_effective.calibration_version,
-            workload_source_id=workload.source_id,
-            workload_config_hash=workload.config_hash,
+            hw_profile_id=hw_profile_id,
+            hw_cfg_commit_sha=hw_commit_sha,
+            hw_cfg_files_sha256=hw_files_sha,
+            calibration_version=cal_ver,
+            workload_source_id=wl_source_id,
+            workload_config_hash=wl_config_hash,
             missing_params_log=missing_params_log,
             coverage_tag_distribution=cov_dist,
             artifact_sha256=artifact_sha256,
@@ -187,9 +195,9 @@ class ContentAddressedStore:
                     result.result_verdict.value,
                     result.run_mode.value,
                     result.solver_mode.value,
-                    hw.profile_id,
-                    hw.hw_cfg_commit_sha,
-                    workload.workload_id,
+                    hw_profile_id,
+                    hw_commit_sha,
+                    wl_id,
                     manifest_sha,
                     str(run_dir),
                 ),

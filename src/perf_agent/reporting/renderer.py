@@ -29,22 +29,41 @@ def _fmt_ki(cycles: float) -> str:
     return f"{cycles:,.0f} ({cycles / 1024.0:.2f} Ki)"
 
 
+def _safe_json_for_script_tag(obj: object) -> str:
+    """Serialize valid JSON safe for inline <script type='application/json'> without breaking quotes."""
+    return (
+        canonical_json(obj, indent=None)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def render_summary_markdown(
     *,
     result: ResultEvidenceIR,
-    hw: HardwarePerformanceIR,
-    workload: WorkloadIR,
+    hw: HardwarePerformanceIR | None,
+    workload: WorkloadIR | None,
 ) -> str:
     """Deterministically render summary.md straight from ResultEvidenceIR (zero LLM math)."""
+    wl_id = workload.workload_id if workload is not None else "missing_workload"
+    hw_profile = hw.profile_id if hw is not None else "missing_hardware"
+    hw_name = hw.display_name if hw is not None else "N/A"
+    hw_deploy = hw.deployment_status.value if hw is not None else "N/A"
+    hw_sha = hw.hw_cfg_commit_sha[:12] if hw is not None else "N/A"
+    clock_ghz = hw.configured_spec.clock_ghz if hw is not None else 1.0
+
     lines: list[str] = [
-        f"# AI Accelerator Performance Analysis Report — `{workload.workload_id}`",
+        f"# AI Accelerator Performance Analysis Report — `{wl_id}`",
         "",
         f"- **Run ID**: `{result.run_id}`",
         f"- **Result Verdict**: `{result.result_verdict.value}`",
         f"- **Run Mode**: `{result.run_mode.value}`"
         + (" **`[SCENARIO_ASSUMED]`**" if result.scenario_watermark else ""),
         f"- **Solver Mode**: `{result.solver_mode.value}`",
-        f"- **Hardware Profile**: `{hw.profile_id}` (`{hw.display_name}`, `deployment_status={hw.deployment_status.value}`, Commit `{hw.hw_cfg_commit_sha[:12]}`)",
+        f"- **Hardware Profile**: `{hw_profile}` (`{hw_name}`, `deployment_status={hw_deploy}`, Commit `{hw_sha}`)",
         f"- **Optimality Level**: `{result.optimality_level.value}`",
         f"- **Coverage Tag**: `{result.coverage_tag.value}`",
         f"- **Primary Bottleneck**: `{result.primary_bottleneck.value}`",
@@ -54,7 +73,7 @@ def render_summary_markdown(
         "| Metric | Value |",
         "|---|---|",
         f"| Total Cycles | {_fmt_ki(result.total_cycles)} |",
-        f"| Total Time (@ {hw.configured_spec.clock_ghz:.1f} GHz) | {_fmt_num(result.total_time_ms, 4)} ms |",
+        f"| Total Time (@ {clock_ghz:.1f} GHz) | {_fmt_num(result.total_time_ms, 4)} ms |",
         f"| `T_phys_abs_lb` (Mapping-Independent) | {_fmt_ki(result.lower_bounds.t_phys_abs_lb)} |",
         f"| `T_lb(pi)` (Graham Conditioned) | {_fmt_ki(result.lower_bounds.t_lb_pi)} |",
         f"| `T_lb_best_found` | {_fmt_ki(result.lower_bounds.t_lb_best_found)} |",
@@ -162,10 +181,16 @@ def render_summary_markdown(
 def render_analysis_html(
     *,
     result: ResultEvidenceIR,
-    hw: HardwarePerformanceIR,
-    workload: WorkloadIR,
+    hw: HardwarePerformanceIR | None,
+    workload: WorkloadIR | None,
 ) -> str:
     """Render 100% offline self-contained interactive HTML report (zero CDN, pure HTML5/CSS3/JS)."""
+    wl_id = workload.workload_id if workload is not None else "missing_workload"
+    hw_profile = hw.profile_id if hw is not None else "missing_hardware"
+    hw_name = hw.display_name if hw is not None else "N/A"
+    hw_deploy = hw.deployment_status.value if hw is not None else "N/A"
+    hw_sha = hw.hw_cfg_commit_sha[:12] if hw is not None else "N/A"
+    clock_ghz = hw.configured_spec.clock_ghz if hw is not None else 1.0
     verdict_cls = {
         "COMPLETE": "good",
         "PARTIAL": "warn",
@@ -228,20 +253,25 @@ def render_analysis_html(
         f"<li><code>{html.escape(u.item_id)}</code> ({html.escape(u.status)}): {html.escape(u.description)}</li>"
         for u in result.unresolved_items
     )
+    missing_items = "".join(
+        f"<li>{html.escape(m)}</li>" for m in result.missing_inputs_checklist
+    )
     banner_extra = ""
     if diag_items:
         banner_extra += f"<div class='alert bad'><strong>Constraint Diagnostics (INVALID):</strong><ul>{diag_items}</ul></div>"
     if unres_items:
         banner_extra += f"<div class='alert warn'><strong>Unresolved TBD/Conflicted Items:</strong><ul>{unres_items}</ul></div>"
+    if missing_items:
+        banner_extra += f"<div class='alert warn'><strong>Missing Inputs Checklist (Tier C PARTIAL):</strong><ul>{missing_items}</ul></div>"
 
-    embedded_json = html.escape(canonical_json(result, indent=None))
+    embedded_json = _safe_json_for_script_tag(result)
 
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Perf Agent Report — {html.escape(workload.workload_id)}</title>
+<title>Perf Agent Report — {html.escape(wl_id)}</title>
 <style>
 :root{{--bg:#f4f6fa;--card:#fff;--ink:#172033;--muted:#64748b;--line:#e2e8f0;--blue:#2563eb;--teal:#0f9d8a;--orange:#d97706;--red:#dc2626}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,-apple-system,sans-serif}}
@@ -269,12 +299,12 @@ th{{background:#f8fafc;color:#475569}}.num{{text-align:right;font-variant-numeri
 <body>
 <div class="wrap">
   <header class="hero">
-    <h1>AI Accelerator Performance Report · {html.escape(workload.workload_id)}</h1>
-    <p>{html.escape(hw.display_name)} ({html.escape(hw.profile_id)}) · hw_cfg Commit <code>{html.escape(hw.hw_cfg_commit_sha[:12])}</code> · Run <code>{html.escape(result.run_id)}</code></p>
+    <h1>AI Accelerator Performance Report · {html.escape(wl_id)}</h1>
+    <p>{html.escape(hw_name)} ({html.escape(hw_profile)}) · hw_cfg Commit <code>{html.escape(hw_sha)}</code> · Run <code>{html.escape(result.run_id)}</code></p>
     <span class="badge {verdict_cls}">Verdict: {html.escape(result.result_verdict.value)}</span>
     <span class="badge">Run Mode: {html.escape(result.run_mode.value)}</span>
     <span class="badge">Solver: {html.escape(result.solver_mode.value)}</span>
-    <span class="badge">Deployment: {html.escape(hw.deployment_status.value)}</span>
+    <span class="badge">Deployment: {html.escape(hw_deploy)}</span>
     <span class="badge">Optimality: {html.escape(result.optimality_level.value)}</span>
     <span class="badge">Coverage: {html.escape(result.coverage_tag.value)}</span>
     {watermark_html}
@@ -291,7 +321,7 @@ th{{background:#f8fafc;color:#475569}}.num{{text-align:right;font-variant-numeri
 
   <section id="tab-overview">
     <div class="grid g4">
-      <div class="card kpi"><div class="k">Total Cycles</div><div class="v">{html.escape(_fmt_ki(result.total_cycles))}</div><div class="sub">{_fmt_num(result.total_time_ms, 4)} ms @ {hw.configured_spec.clock_ghz:.1f} GHz</div></div>
+      <div class="card kpi"><div class="k">Total Cycles</div><div class="v">{html.escape(_fmt_ki(result.total_cycles))}</div><div class="sub">{_fmt_num(result.total_time_ms, 4)} ms @ {clock_ghz:.1f} GHz</div></div>
       <div class="card kpi"><div class="k">Effective MAC Util (eta_eff)</div><div class="v">{html.escape(_fmt_pct(result.aggregate_mac_util.eta_eff_engine))}</div><div class="sub">Executed: {html.escape(_fmt_pct(result.aggregate_mac_util.eta_exec_engine))}</div></div>
       <div class="card kpi"><div class="k">Graham Lower Bound T_lb(pi)</div><div class="v">{html.escape(_fmt_ki(result.lower_bounds.t_lb_pi))}</div><div class="sub">Abs LB: {html.escape(_fmt_ki(result.lower_bounds.t_phys_abs_lb))}</div></div>
       <div class="card kpi"><div class="k">Primary Bottleneck</div><div class="v" style="font-size:17px">{html.escape(result.primary_bottleneck.value)}</div><div class="sub">Coverage: {html.escape(result.coverage_tag.value)}</div></div>

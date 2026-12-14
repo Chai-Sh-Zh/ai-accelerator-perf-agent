@@ -57,7 +57,7 @@ def compute_op_buffer_footprint(
     if not op.is_mac_op:
         # Pure non-MAC operators (VAE / TRANS / RVV) have no GEMM weights and do not allocate L0 / Scale SRAM
         elems = op.vector_elements or (op.m_tokens * op.n_dim)
-        tile_elems = min(elems, s_eff * n1_eff)
+        tile_elems = elems if om.s_tile is None and om.l1_tile_n >= op.n_dim else min(elems, s_eff * n1_eff)
         l1_act = int(math.ceil(tile_elems * b_a))
         l1_out = int(math.ceil(tile_elems * b_o))
         ddr_act = int(math.ceil(elems * b_a))
@@ -94,11 +94,17 @@ def compute_op_buffer_footprint(
     l0_total = l0_act + l0_wgt
 
     # Scale SRAM per slice (32 KiB total = 16 KiB ACT + 16 KiB WGT)
-    scale_wgt_pp = int(math.ceil(2 * k_eff * n0_eff * b_scale)) if b_scale > 0 else 0
+    grp = op.quant_format.scale_group_size
+    if grp is not None and b_scale > 0:
+        bytes_per_group = round(b_scale * grp)
+        num_groups = math.ceil(k_eff / grp)
+        scale_wgt_pp = int(2 * num_groups * n0_eff * bytes_per_group)
+    else:
+        scale_wgt_pp = int(math.ceil(2 * k_eff * n0_eff * b_scale)) if b_scale > 0 else 0
     if op.quant_format.is_hw_block_quant:
         # Hardware native block quant (MX-32 / NV-16) also occupies ACT Scale slot (1 byte per group of 32 or 16)
-        grp = op.quant_format.scale_group_size or 32
-        scale_act = int(math.ceil(per_slice_tokens * (k_eff / grp) * 1.0))
+        act_grp = grp or 32
+        scale_act = int(per_slice_tokens * math.ceil(k_eff / act_grp))
     else:
         scale_act = 0
     scale_total = scale_wgt_pp + scale_act
@@ -143,10 +149,38 @@ class LegalityChecker:
 
         for op in workload.operators:
             om = mapping.mapping_for(op.op_id)
-            fp = compute_op_buffer_footprint(op, om, hw)
-            total_ddr_bytes += fp.ddr_total_footprint_bytes
 
-            # 1. N0 <= N1
+            # 0. Positive tile dimension guards (prevent ZeroDivisionError / negative tile bugs)
+            if om.s_tile is not None and om.s_tile <= 0:
+                diags.append(
+                    ConstraintDiagnostic(
+                        code="INVALID_TILE_DIM",
+                        subsystem="Tiling",
+                        message=f"s_tile ({om.s_tile}) must be strictly positive (> 0).",
+                        observed=om.s_tile,
+                        limit=">= 1",
+                        unit="tokens",
+                        op_id=op.op_id,
+                        auto_fixable=False,
+                        remediation="Set s_tile >= 1 or None.",
+                    )
+                )
+            if om.k_tile is not None and om.k_tile <= 0:
+                diags.append(
+                    ConstraintDiagnostic(
+                        code="INVALID_TILE_DIM",
+                        subsystem="Tiling",
+                        message=f"k_tile ({om.k_tile}) must be strictly positive (> 0).",
+                        observed=om.k_tile,
+                        limit=">= 1",
+                        unit="channels",
+                        op_id=op.op_id,
+                        auto_fixable=False,
+                        remediation="Set k_tile >= 1 or None.",
+                    )
+                )
+
+            # 1. N0 <= N1 (and both positive)
             if om.l0_tile_n <= 0 or om.l1_tile_n <= 0 or om.l0_tile_n > om.l1_tile_n:
                 diags.append(
                     ConstraintDiagnostic(
@@ -162,8 +196,19 @@ class LegalityChecker:
                     )
                 )
 
-            # 2. L1 capacity <= 4 MiB
-            if op.is_mac_op and fp.l1_total_bytes > cfg.l1_size_bytes:
+            # Compute buffer footprint safely (clamping non-positive tile dims only for footprint inspection)
+            safe_om = replace(
+                om,
+                s_tile=om.s_tile if (om.s_tile is None or om.s_tile > 0) else 1,
+                k_tile=om.k_tile if (om.k_tile is None or om.k_tile > 0) else 1,
+                l1_tile_n=max(1, om.l1_tile_n),
+                l0_tile_n=max(1, min(om.l0_tile_n, max(1, om.l1_tile_n))),
+            )
+            fp = compute_op_buffer_footprint(op, safe_om, hw)
+            total_ddr_bytes += fp.ddr_total_footprint_bytes
+
+            # 2. L1 capacity <= 4 MiB (applies to BOTH MAC and non-MAC operators!)
+            if fp.l1_total_bytes > cfg.l1_size_bytes:
                 diags.append(
                     ConstraintDiagnostic(
                         code="L1_CAPACITY_OVERFLOW",
@@ -254,7 +299,7 @@ class LegalityChecker:
                         )
                     )
 
-            # 7. Innermost dimension 64 B alignment
+            # 7. Innermost dimension 64 B alignment (input K*b_a and MAC output N*b_o)
             inner_bytes = (
                 op.inner_dim_bytes_override
                 if op.inner_dim_bytes_override is not None
@@ -272,6 +317,38 @@ class LegalityChecker:
                         op_id=op.op_id,
                     )
                 )
+            elif op.is_mac_op and op.inner_dim_bytes_override is None:
+                out_inner_bytes = int(round(op.n_dim * op.out_bytes_per_elem))
+                if out_inner_bytes % align_64 != 0:
+                    diags.append(
+                        ConstraintDiagnostic(
+                            code="TENSOR_INNER_DIM_ALIGN_64B",
+                            subsystem="Alignment",
+                            message=f"Output tensor inner dimension ({out_inner_bytes} B) is not {align_64} B aligned.",
+                            observed=out_inner_bytes,
+                            limit=align_64,
+                            unit="bytes",
+                            op_id=op.op_id,
+                        )
+                    )
+
+            # Check implicit workload edge DDR residency for L1-only engines (DVE / TRANS)
+            if op.engine_hint in self._L1_ONLY_ENGINES:
+                for edge in workload.edges:
+                    if (edge.src_op == op.op_id or edge.dst_op == op.op_id) and edge.residency_state.value == "materialized_ddr":
+                        diags.append(
+                            ConstraintDiagnostic(
+                                code="DVE_TRANS_ILLEGAL_MEM_SPACE",
+                                subsystem="PortMatrix",
+                                message=(
+                                    f"{op.engine_hint.value} only supports L1<->L1 access; edge {edge.edge_id} "
+                                    "declares materialized_ddr residency."
+                                ),
+                                observed="materialized_ddr",
+                                limit="L1",
+                                op_id=op.op_id,
+                            )
+                        )
 
             # 8. L0 allocation 64 KiB alignment
             l0_align = cfg.l0_alignment_size_bytes
@@ -558,7 +635,23 @@ def auto_retile_mapping(
     for op in workload.operators:
         om = mapping.mapping_for(op.op_id)
         if not op.is_mac_op:
-            new_op_mappings.append(om)
+            # Non-MAC L1 overflow auto-retiling via s_tile / l1_tile_n shrink
+            s_tile = om.s_tile if om.s_tile is not None else op.m_tokens
+            n1 = om.l1_tile_n
+            for _ in range(16):
+                cand = replace(om, s_tile=s_tile, l1_tile_n=n1)
+                fp = compute_op_buffer_footprint(op, cand, hw)
+                if fp.l1_total_bytes <= cfg.l1_size_bytes:
+                    break
+                if s_tile > cfg.num_slices:
+                    s_tile = max(cfg.num_slices, s_tile // 2)
+                    actions.append(f"{op.op_id}: s_tile -> {s_tile} (non-MAC L1 fit)")
+                elif n1 > 64:
+                    n1 = max(64, n1 // 2)
+                    actions.append(f"{op.op_id}: l1_tile_n -> {n1} (non-MAC L1 fit)")
+                else:
+                    break
+            new_op_mappings.append(replace(om, s_tile=s_tile, l1_tile_n=n1))
             continue
 
         s_tile = om.s_tile if om.s_tile is not None else op.m_tokens

@@ -12,6 +12,7 @@ from perf_agent.adapters.hw_cfg_adapter import (
     run_hw_cfg_baseline_check,
     verify_snapshot_matches_live_repo,
 )
+from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.ir.base import (
     OptimalityLevel,
     QuantFormat,
@@ -67,8 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--k-dim", type=int, default=2048, help="Input dimension K (for q_gate_proj)")
     run_p.add_argument("--n-dim", type=int, default=8192, help="Output dimension N (for q_gate_proj)")
     run_p.add_argument("--quant", choices=[q.value for q in QuantFormat], default=QuantFormat.W4A16_RAW.value)
-    run_p.add_argument("--l1-tile", type=int, default=1024, help="L1 output tile N1")
-    run_p.add_argument("--l0-tile", type=int, default=128, help="L0 output tile N0")
+    run_p.add_argument("--l1-tile", type=int, default=None, help="L1 output tile N1 (defaults to preset legal tiling)")
+    run_p.add_argument("--l0-tile", type=int, default=None, help="L0 output tile N0 (defaults to preset legal tiling)")
+    run_p.add_argument("--s-tile", type=int, default=None, help="Optional token S-tile override")
     run_p.add_argument("--auto-retile", action="store_true", help="Enable deterministic auto-retiling on SRAM overflow")
     run_p.add_argument("--ideal-overhead-ref", action="store_true", help="Run ideal-overhead reference mode")
     run_p.add_argument("--override", action="append", default=[], help="Scenario override key=value (repeatable)")
@@ -133,8 +135,12 @@ def main(argv: list[str] | None = None) -> int:
             include_tbd_vae=True,
         )
 
+    explicit_tiling = (args.l1_tile is not None) or (args.l0_tile is not None) or (args.s_tile is not None)
+    l1_n = args.l1_tile if args.l1_tile is not None else 1024
+    l0_n = args.l0_tile if args.l0_tile is not None else 128
+
     op_mappings = tuple(
-        OperatorMapping(op_id=op.op_id, l1_tile_n=args.l1_tile, l0_tile_n=args.l0_tile)
+        OperatorMapping(op_id=op.op_id, l1_tile_n=l1_n, l0_tile_n=l0_n, s_tile=args.s_tile)
         for op in wl.operators
     )
     mapping = MappingIR(
@@ -145,6 +151,9 @@ def main(argv: list[str] | None = None) -> int:
         ideal_overhead_ref=bool(args.ideal_overhead_ref),
         operator_mappings=op_mappings,
     )
+    # Built-in multi-op presets default to legal per-op SRAM tiling unless user explicitly overrides tiles
+    if not explicit_tiling and args.workload in {"two_op", "two_op_tbd_vae"} and mapping.solver_mode == SolverMode.PHYSICS_STRICT:
+        mapping, _ = auto_retile_mapping(wl, hw_ir, mapping)
     overrides = _parse_overrides(args.override)
     # Normalize replay_command by omitting transient output/store paths so RunManifest stays byte-identical across replays
     raw_argv = list(argv if argv is not None else sys.argv[1:])

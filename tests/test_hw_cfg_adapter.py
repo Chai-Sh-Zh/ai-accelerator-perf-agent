@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -20,7 +21,21 @@ from perf_agent.ir.base import (
     EvidenceType,
 )
 
-LIVE_HW_CFG = Path("/home/chaishuangzhi/workspace_arch_model/hw_cfg_gerrit_work")
+
+def _discover_live_hw_cfg() -> Path | None:
+    env_dir = os.environ.get("PERF_AGENT_HW_CFG_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        return p if p.exists() else None
+    repo_parent = Path(__file__).resolve().parents[2]
+    if repo_parent.is_dir():
+        for cand in sorted(repo_parent.iterdir()):
+            if cand.is_dir() and (cand / "hardware_spec.h").exists() and (cand / "tools" / "check.sh").exists():
+                return cand
+    return None
+
+
+LIVE_HW_CFG = _discover_live_hw_cfg()
 
 
 class TestHwCfgAdapter(unittest.TestCase):
@@ -91,8 +106,8 @@ class TestHwCfgAdapter(unittest.TestCase):
             parse_hw_cfg_directory(expected_commit_sha="0000000000000000000000000000000000000000")
 
     def test_live_hw_cfg_repo_parity_and_51_baseline_checks(self) -> None:
-        if not LIVE_HW_CFG.exists():
-            self.skipTest("Live hw_cfg_gerrit_work repo not present in this environment")
+        if LIVE_HW_CFG is None or not LIVE_HW_CFG.exists():
+            self.skipTest("Live hw_cfg repo not configured (set PERF_AGENT_HW_CFG_DIR to enable)")
         # 1. Byte-level parity between live repo and locked snapshot
         parity = verify_snapshot_matches_live_repo(LIVE_HW_CFG)
         self.assertTrue(all(parity.values()), f"Snapshot parity mismatch: {parity}")

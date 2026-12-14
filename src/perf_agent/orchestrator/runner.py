@@ -145,16 +145,10 @@ def run_perf_analysis(
     cur_hw = hw
     cur_mapping = mapping
 
-    # Deterministic run_id strictly derived from inputs (zero timestamps / random UUIDs)
-    cache_seed = {
-        "workload": cur_workload,
-        "hw_profile_id": cur_hw.profile_id if cur_hw else None,
-        "hw_commit": cur_hw.hw_cfg_commit_sha if cur_hw else None,
-        "mapping": cur_mapping,
-        "run_mode": run_mode.value,
-        "overrides": overrides,
-    }
-    run_id = f"run_{sha256_obj(cache_seed)[:16]}"
+    def _compute_run_id(wl: WorkloadIR | None, hw_ir: HardwarePerformanceIR | None, mp: MappingIR) -> str:
+        return f"run_{sha256_obj({'workload': wl, 'hw_profile_id': hw_ir.profile_id if hw_ir else None, 'hw_commit': hw_ir.hw_cfg_commit_sha if hw_ir else None, 'mapping': mp, 'run_mode': run_mode.value, 'overrides': overrides})[:16]}"
+
+    run_id = _compute_run_id(cur_workload, cur_hw, cur_mapping)
 
     if cancel_requested:
         fsm.cancel("Cancelled before Planning")
@@ -173,48 +167,106 @@ def run_perf_analysis(
         )
         return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
 
-    # 1. Created -> Planning (+ WaitingForInput loop if Tier C blocker hit)
-    fsm.transition(StateName.PLANNING, "Begin planning and 3-tier missing-parameter analysis")
-    plan = evaluate_planning_parameters(
-        workload=cur_workload,
-        hw=cur_hw,
-        run_mode=run_mode,
-        assumption_overrides=overrides,
-    )
+    try:
+        # 1. Created -> Planning (+ WaitingForInput loop if Tier C blocker hit)
+        fsm.transition(StateName.PLANNING, "Begin planning and 3-tier missing-parameter analysis")
+        plan = evaluate_planning_parameters(
+            workload=cur_workload,
+            hw=cur_hw,
+            run_mode=run_mode,
+            assumption_overrides=overrides,
+        )
 
-    if plan.has_tier_c_blocker:
-        fsm.transition(StateName.WAITING_FOR_INPUT, f"Tier C missing inputs: {list(plan.tier_c_missing)}")
-        if hitl_input_callback is not None:
-            new_w, new_hw = hitl_input_callback(plan.tier_c_missing)
-            if new_w is not None:
-                cur_workload = new_w
-            if new_hw is not None:
-                cur_hw = new_hw
-            fsm.transition(StateName.PLANNING, "User supplied Tier C inputs; re-planning")
-            plan = evaluate_planning_parameters(
-                workload=cur_workload,
-                hw=cur_hw,
-                run_mode=run_mode,
-                assumption_overrides=overrides,
-            )
+        if plan.has_tier_c_blocker:
+            fsm.transition(StateName.WAITING_FOR_INPUT, f"Tier C missing inputs: {list(plan.tier_c_missing)}")
+            if hitl_input_callback is not None:
+                new_w, new_hw = hitl_input_callback(plan.tier_c_missing)
+                if new_w is not None:
+                    cur_workload = new_w
+                if new_hw is not None:
+                    cur_hw = new_hw
+                run_id = _compute_run_id(cur_workload, cur_hw, cur_mapping)
+                fsm.transition(StateName.PLANNING, "User supplied Tier C inputs; re-planning")
+                plan = evaluate_planning_parameters(
+                    workload=cur_workload,
+                    hw=cur_hw,
+                    run_mode=run_mode,
+                    assumption_overrides=overrides,
+                )
 
-        if plan.has_tier_c_blocker or cur_workload is None or cur_hw is None:
-            fsm.transition(StateName.DELIVERING, "Tier C skipped/unresolved -> direct PARTIAL delivery")
-            fsm.transition(StateName.TERMINATED, "Delivered PARTIAL with missing_inputs_checklist", verdict=ResultVerdict.PARTIAL)
-            res = _empty_result_for_early_exit(
-                run_id=run_id,
-                verdict=ResultVerdict.PARTIAL,
-                run_mode=run_mode,
-                solver_mode=cur_mapping.solver_mode,
-                scenario_watermark=plan.scenario_watermark,
-                optimality_level=cur_mapping.optimality_level,
-                legality_diagnostics=(),
-                missing_inputs=plan.tier_c_missing,
-                assumption_overrides=plan.effective_overrides,
-                gate_results=(),
-                state_trace=fsm.trace,
-            )
-            return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
+            if plan.has_tier_c_blocker or cur_workload is None or cur_hw is None:
+                fsm.transition(StateName.DELIVERING, "Tier C skipped/unresolved -> direct PARTIAL delivery")
+                fsm.transition(
+                    StateName.TERMINATED,
+                    "Delivered PARTIAL with missing_inputs_checklist",
+                    verdict=ResultVerdict.PARTIAL,
+                )
+                res = _empty_result_for_early_exit(
+                    run_id=run_id,
+                    verdict=ResultVerdict.PARTIAL,
+                    run_mode=run_mode,
+                    solver_mode=cur_mapping.solver_mode,
+                    scenario_watermark=plan.scenario_watermark,
+                    optimality_level=cur_mapping.optimality_level,
+                    legality_diagnostics=(),
+                    missing_inputs=plan.tier_c_missing,
+                    assumption_overrides=plan.effective_overrides,
+                    gate_results=(),
+                    state_trace=fsm.trace,
+                )
+                summary_md = render_summary_markdown(result=res, hw=cur_hw, workload=cur_workload)
+                analysis_html = render_analysis_html(result=res, hw=cur_hw, workload=cur_workload)
+                bundle: DeliveryBundle | None = None
+                if store_root is not None or output_dir is not None:
+                    effective_store = store_root or (
+                        output_dir.parent if output_dir is not None else Path(".perf_agent_store")
+                    )
+                    store = ContentAddressedStore(effective_store)
+                    cache_key = store.compute_cache_key(
+                        workload=cur_workload,
+                        hw=cur_hw,
+                        mapping=cur_mapping,
+                        run_mode=run_mode.value,
+                        assumption_overrides=plan.effective_overrides,
+                    )
+                    tier_c_log = tuple(
+                        {"tier": "Tier_C", "missing_input": item} for item in plan.tier_c_missing
+                    )
+                    bundle = store.persist_delivery_bundle(
+                        cache_key=cache_key,
+                        workload=cur_workload,
+                        hw=cur_hw,
+                        mapping=cur_mapping,
+                        result=res,
+                        summary_md=summary_md,
+                        analysis_html=analysis_html,
+                        missing_params_log=plan.tier_a_derivations + plan.tier_b_assumptions + tier_c_log,
+                        replay_command=replay_command,
+                        output_dir=output_dir,
+                    )
+                return PipelineRunOutput(
+                    result=res,
+                    bundle=bundle,
+                    summary_md=summary_md,
+                    analysis_html=analysis_html,
+                )
+    except Exception as exc:
+        if not fsm.is_terminal:
+            fsm.fail(f"Internal error during Planning: {type(exc).__name__}: {exc}")
+        res = _empty_result_for_early_exit(
+            run_id=run_id,
+            verdict=ResultVerdict.FAILED,
+            run_mode=run_mode,
+            solver_mode=cur_mapping.solver_mode,
+            scenario_watermark=(run_mode == RunMode.SCENARIO),
+            optimality_level=cur_mapping.optimality_level,
+            legality_diagnostics=(),
+            missing_inputs=(f"Internal failure: {type(exc).__name__}: {exc}",),
+            assumption_overrides=overrides,
+            gate_results=(),
+            state_trace=fsm.trace,
+        )
+        return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
 
     assert cur_workload is not None and cur_hw is not None
 
@@ -362,6 +414,7 @@ def run_perf_analysis(
                 scenario_watermark=plan.scenario_watermark,
                 coverage_tag=cov_tag,
                 operator_results=solve_out.operator_results,
+                clock_ghz=cur_hw.configured_spec.clock_ghz,
             )
 
             if (not gate1.passed or not gate3.passed) and fsm.can_revise:

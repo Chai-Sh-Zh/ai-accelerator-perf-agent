@@ -323,15 +323,114 @@ def mint_evidence_id(namespace: str, metric_name: str, payload: Any) -> str:
     return f"ev_{safe_ns}_{safe_metric}_{digest}"
 
 
+def _parse_yaml_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if not s or s in {"null", "Null", "NULL", "~"}:
+        return None
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    if s in {"true", "True", "TRUE"}:
+        return True
+    if s in {"false", "False", "FALSE"}:
+        return False
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(item) for item in inner.split(",")]
+    try:
+        if s.startswith(("0x", "0X")):
+            return int(s, 16)
+        if "." in s or "e" in s or "E" in s:
+            return float(s)
+        return int(s)
+    except ValueError:
+        return s
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _stdlib_load_yaml(text: str) -> dict[str, Any]:
+    """Zero-dependency YAML subset parser supporting nested mappings, lists, and inline arrays."""
+    raw_lines: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        raw_lines.append((indent, cleaned.lstrip(" ")))
+
+    def _parse_block(start: int, base_indent: int) -> tuple[Any, int]:
+        if start >= len(raw_lines):
+            return {}, start
+        if raw_lines[start][1].startswith("- "):
+            items: list[Any] = []
+            i = start
+            while i < len(raw_lines) and raw_lines[i][0] == base_indent and raw_lines[i][1].startswith("- "):
+                rest = raw_lines[i][1][2:].strip()
+                if ":" in rest and not (rest.startswith('"') or rest.startswith("'")):
+                    k, v = rest.split(":", 1)
+                    item_dict: dict[str, Any] = {k.strip(): _parse_yaml_scalar(v) if v.strip() else None}
+                    i += 1
+                    if i < len(raw_lines) and raw_lines[i][0] > base_indent:
+                        sub_val, i = _parse_block(i, raw_lines[i][0])
+                        if isinstance(sub_val, dict):
+                            item_dict.update(sub_val)
+                    items.append(item_dict)
+                else:
+                    items.append(_parse_yaml_scalar(rest))
+                    i += 1
+            return items, i
+
+        mapping: dict[str, Any] = {}
+        i = start
+        while i < len(raw_lines) and raw_lines[i][0] == base_indent:
+            line = raw_lines[i][1]
+            if line.startswith("- "):
+                break
+            k, sep, v = line.partition(":")
+            if not sep:
+                raise ValueError(f"Invalid YAML line: {line!r}")
+            key = k.strip().strip('"').strip("'")
+            val_s = v.strip()
+            if val_s:
+                mapping[key] = _parse_yaml_scalar(val_s)
+                i += 1
+            else:
+                i += 1
+                if i < len(raw_lines) and raw_lines[i][0] > base_indent:
+                    sub, i = _parse_block(i, raw_lines[i][0])
+                    mapping[key] = sub
+                else:
+                    mapping[key] = None
+        return mapping, i
+
+    root, _ = _parse_block(0, raw_lines[0][0] if raw_lines else 0)
+    if not isinstance(root, dict):
+        raise ValueError(f"Expected mapping at YAML root, got {type(root).__name__}")
+    return root
+
+
 def load_yaml_file(path: Path) -> dict[str, Any]:
-    """Load a YAML file using PyYAML if available, falling back to JSON when applicable."""
+    """Load a YAML file using PyYAML if available, falling back to zero-dependency stdlib YAML parser."""
     text = path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore[import-untyped]
 
         loaded = yaml.safe_load(text)
     except ModuleNotFoundError:
-        loaded = json.loads(text)
+        loaded = _stdlib_load_yaml(text)
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected mapping at root of {path}, got {type(loaded).__name__}")
     return loaded

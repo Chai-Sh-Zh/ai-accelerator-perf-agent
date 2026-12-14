@@ -158,11 +158,18 @@ def compute_littles_law_ddr_cycles(
     )
 
 
-def _op_theoretical_compute_cycles(op: OperatorNode, hw: HardwarePerformanceIR) -> float:
+def _op_theoretical_compute_cycles(
+    op: OperatorNode,
+    hw: HardwarePerformanceIR,
+    assumption_overrides: dict[str, object] | None = None,
+) -> float:
     peak = hw.theoretical_peak
     if op.is_mac_op:
-        if op.engine_hint == EngineType.DVE:
-            return float(op.useful_macs) / float(peak.dve_peak_macs_per_cycle)
+        if op.engine_hint == EngineType.DVE or "TBD-DVE-SPEC" in op.tbd_item_ids:
+            dve_ceil = max(576.0, float(peak.dve_peak_macs_per_cycle))
+            if assumption_overrides and assumption_overrides.get("dve_peak_macs_per_cycle") is not None:
+                dve_ceil = max(dve_ceil, float(assumption_overrides["dve_peak_macs_per_cycle"]))  # type: ignore[arg-type]
+            return float(op.useful_macs) / dve_ceil
         return float(op.useful_macs) / float(peak.core_tae_peak_macs(op.quant_format))
     # Non-MAC vector/transpose theoretical peak work
     if op.engine_hint == EngineType.VAE:
@@ -216,6 +223,7 @@ def compute_three_layer_lower_bounds(
     mapping: MappingIR,
     per_op_resource_work: dict[str, dict[str, float]],
     candidate_t_lbs: list[float] | None = None,
+    assumption_overrides: dict[str, object] | None = None,
 ) -> LowerBoundBreakdown:
     """Compute Layer 1 strict 3-tier Graham lower bounds using theoretical_peak track (Section 4.3).
 
@@ -230,7 +238,9 @@ def compute_three_layer_lower_bounds(
     ops = workload.operators
 
     # 1. Mapping-independent absolute physical lower bound T_phys_abs_lb(G)
-    total_useful_compute_cyc = sum(_op_theoretical_compute_cycles(op, hw) for op in ops)
+    total_useful_compute_cyc = sum(
+        _op_theoretical_compute_cycles(op, hw, assumption_overrides) for op in ops
+    )
     total_mandatory_ddr_bytes = sum(
         per_op_resource_work[op.op_id].get("mandatory_ddr_bytes", 0.0) for op in ops
     )
