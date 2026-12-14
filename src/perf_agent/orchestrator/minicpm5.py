@@ -3,12 +3,16 @@ from html import escape
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
-from perf_agent.adapters.model_topology_adapter import load_minicpm5_topology
+from perf_agent.adapters.model_topology_adapter import build_linear_workload, load_minicpm5_topology
+from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.engine.moe_attention import decode_sequence, decode_step, prefill_bound
-from perf_agent.ir.base import canonical_json, sha256_bytes, sha256_obj
+from perf_agent.ir.base import ResultVerdict, RunMode, canonical_json, sha256_bytes, sha256_obj
+from perf_agent.ir.mapping import MappingIR, OperatorMapping
+from perf_agent.orchestrator.runner import run_perf_analysis
 
 
-def deliver_minicpm5(output_dir: Path) -> dict[str, object]:
+def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
+                     include_linear_diagnostics: bool = False) -> dict[str, object]:
     t = load_minicpm5_topology()
     hw = load_hardware_performance_ir()
     assumptions = {"TRANS": "64 B/c L1 shared R/W", "RVV": "parametric_excluded",
@@ -28,16 +32,22 @@ def deliver_minicpm5(output_dir: Path) -> dict[str, object]:
         "recommended_profiling_counters": ["Per-Expert Token Histogram", "TRANS_DISPATCH_CYC",
                                              "DDR_RD_WR_BURST_EFF", "L1_BANK_CONFLICT_CYC"],
     }
+    if reference_dir is not None:
+        from perf_agent.audit_harness.arch_model_diff_harness import verify_reference
+
+        result["tier0_reference"] = verify_reference(reference_dir)
+    if include_linear_diagnostics:
+        result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics")
     workload = {"model": "openbmb/MiniCPM5-15B-A2.5B", "topology": t,
                 "config_hash": t.config_hash, "total_parameters": t.parameter_groups(),
                 "active_parameters": t.parameter_groups(active=True),
                 "static_weight_bytes": t.weight_bytes(),
                 "active_weight_bytes": t.weight_bytes(active=True),
                 "batch": 1, "sequence": 4096, "initial_context": 4096, "output_tokens": 128}
-    artifacts = {"workload_ir.json": workload, "hardware_performance_ir.json": hw,
-                 "mapping_ir.json": {"status": "PENDING", "requested_fusion_masks": ["1111111", "0000000"],
+    artifacts = {"workload_inventory.json": workload, "hardware_inventory.json": hw,
+                 "mapping_inventory.json": {"status": "PENDING", "requested_fusion_masks": ["1111111", "0000000"],
                                      "residency_policy": "resident_l1 with materialized_ddr overflow"},
-                 "result_evidence_ir.json": result}
+                 "analytical_inventory.json": result}
     output_dir.mkdir(parents=True, exist_ok=True)
     hashes = {}
     for name, payload in artifacts.items():
@@ -59,5 +69,32 @@ def deliver_minicpm5(output_dir: Path) -> dict[str, object]:
         hashes[name] = sha256_bytes(content.encode())
     manifest = {"artifact_sha256": hashes, "config_hash": t.config_hash,
                 "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, "deterministic_signature": sha256_obj(hashes)}
-    (output_dir / "run_manifest.json").write_text(canonical_json(manifest), encoding="utf-8")
+    (output_dir / "inventory_manifest.json").write_text(canonical_json(manifest), encoding="utf-8")
     return result
+
+
+def deliver_linear_diagnostics(output_dir: Path) -> list[dict[str, object]]:
+    """Run the linear subset through the existing typed pipeline and gates."""
+    hw = load_hardware_performance_ir()
+    reports = []
+    for fused in (False, True):
+        workload = build_linear_workload(sequence=1, fusion=fused)
+        mapping = MappingIR(
+            mapping_id=f"minicpm5_linear_qkv_fusion_{int(fused)}",
+            enable_auto_retile=True,
+            operator_mappings=tuple(OperatorMapping(op_id=op.op_id, s_tile=64, k_tile=512)
+                                    for op in workload.operators))
+        mapping, _ = auto_retile_mapping(workload, hw, mapping)
+        output = run_perf_analysis(
+            workload=workload, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": False},
+            output_dir=output_dir / ("qkv_fused" if fused else "qkv_unfused"),
+            replay_command="perf-agent minicpm5 --linear-diagnostics")
+        reports.append({"scope": "linear_backbone_subset", "batch": 1, "sequence": 1,
+                        "routing": "deterministic_uniform_integer_histogram", "qkv_fused": fused,
+                        "result_verdict": output.result.result_verdict.value,
+                        "cycles": output.result.total_cycles,
+                        "gates_passed": all(gate.passed for gate in output.result.gate_results)})
+        if output.result.result_verdict != ResultVerdict.COMPLETE:
+            reports[-1]["blocking_diagnostics"] = [d.code for d in output.result.legality_diagnostics]
+    return reports

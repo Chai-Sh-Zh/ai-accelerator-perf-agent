@@ -44,6 +44,9 @@ class MiniCPM5Tests(unittest.TestCase):
                 routing_summary(1, alpha)
         with self.assertRaises(ValueError):
             decode_sequence(initial_context=524288)
+        for context in (True, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                decode_sequence(initial_context=context)
         self.assertGreater(prefill_bound()["compute_lb_ms"], 1035)
         self.assertGreater(decode_step(16, 4097)["ddr_lb_cycles"] / 1e6, 64)
 
@@ -51,5 +54,38 @@ class MiniCPM5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
             deliver_minicpm5(Path(first))
             deliver_minicpm5(Path(second))
+            self.assertTrue((Path(first) / "inventory_manifest.json").exists())
+            self.assertFalse((Path(first) / "workload_ir.json").exists())
             for artifact in Path(first).iterdir():
                 self.assertEqual(artifact.read_bytes(), (Path(second) / artifact.name).read_bytes())
+
+    def test_linear_subset_scope(self):
+        from perf_agent.adapters.model_topology_adapter import build_linear_workload
+
+        for fused in (False, True):
+            workload = build_linear_workload(sequence=1, fusion=fused)
+            self.assertEqual(workload.expected_total_params, workload.parsed_total_params())
+            self.assertTrue(all(op.param_count == op.k_dim * op.n_dim for op in workload.operators))
+            self.assertEqual(workload.edges, ())
+
+    def test_reference_mismatch_blocks_execution(self):
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        from perf_agent.audit_harness.arch_model_diff_harness import verify_reference
+
+        with patch("perf_agent.audit_harness.arch_model_diff_harness.subprocess.run") as run:
+            run.side_effect = [CompletedProcess([], 0, "wrong-sha\n", ""),
+                               CompletedProcess([], 0, "", "")]
+            report = verify_reference(Path("."))
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertFalse(report["alignment_passed"])
+            self.assertEqual(run.call_count, 2)
+
+    def test_reference_missing_checkout_is_reported(self):
+        from perf_agent.audit_harness.arch_model_diff_harness import verify_reference
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = verify_reference(Path(directory) / "missing")
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertFalse(report["baseline_passed"])

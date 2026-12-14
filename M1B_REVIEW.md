@@ -39,10 +39,21 @@ alpha 表示支持专家集收缩到 ceil(160/alpha)，最小 16。真实路由�
 - ruff check src tests 通过。
 - 本地 ArchEva 257/257 检查通过，其 SHA 与方案锁定值有差异。
 
+## Review 修复记录
+
+- Decode 初始上下文拒绝布尔值、浮点数和 NaN，避免无效输入进入逐步累计。
+- 解析盘点输出使用 workload_inventory.json、hardware_inventory.json、mapping_inventory.json、analytical_inventory.json 和 inventory_manifest.json。正式四大 IR 交付仍待完成。
+- 新增可选线性子集诊断，经已有类型化 IR、状态机、容量校验和 Gate 1–4 执行。每个算子的参数量严格对应自身矩阵，子集参数守恒独立于全模型参数盘点。
+- 诊断采用 B=1、S=1 的确定性整数路由，两次执行分别打开和关闭 QKV 合并。该选择用于控制诊断产物规模，结果记录实际工况。七位融合和主工况验收仍待完成。
+- 可选参考版本检查在 SHA 不匹配、工作区存在已跟踪修改、Git 失败、目录缺失或执行超时时返回 BLOCKED。在固定版本上才执行 257 项基线检查，16 算子对齐结果始终保留未通过状态。
+- 已实际运行带线性诊断及参考校验的 minicpm5 入口，顶层裁决为 PARTIAL。
+- 本轮未实现 M2 DES、全量扫描或 Ragged 优化。上述 P1 缺口仍未关闭，M1b 整体验收仍未通过。
+
 ## 重放
 
 ```bash
 PYTHONPATH=src python3 -m perf_agent minicpm5 --out-dir ./runs/m1b-inventory
+PYTHONPATH=src python3 -m perf_agent minicpm5 --out-dir ./runs/m1b-diagnostics --linear-diagnostics --reference-dir /path/to/arch_model
 PYTHONPATH=src python3 -m unittest discover -s tests -q
 ruff check src tests
 ```

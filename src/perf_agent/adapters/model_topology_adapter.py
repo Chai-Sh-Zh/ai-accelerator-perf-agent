@@ -46,3 +46,51 @@ def load_minicpm5_topology() -> MiniCPM5Topology:
     if sum(topology.parameter_groups(active=True).values()) != 2504574976:
         raise ValueError("Active parameter conservation failed")
     return topology
+
+
+def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
+    """Construct the executable linear subset with its own parameter scope."""
+    from perf_agent.ir.base import EngineType, ExecutionPhase, QuantFormat
+    from perf_agent.ir.workload import OperatorNode, WorkloadIR
+
+    if type(batch) is not int or batch < 1 or type(sequence) is not int or not 1 <= sequence <= 524288:
+        raise ValueError("Positive integer batch and sequence within the context window required")
+    topology = load_minicpm5_topology()
+    ops = []
+    rows = batch * sequence
+
+    def linear(name, k, n, *, count=rows, params=None, quant=QuantFormat.W4A16_G128_SCALE):
+        ops.append(OperatorNode(op_id=name, op_type="linear", engine_hint=EngineType.TAE,
+                                quant_format=quant, m_tokens=count, k_dim=k, n_dim=n,
+                                param_count=k * n if params is None else params))
+
+    for layer in range(28):
+        prefix = f"layer_{layer:02d}"
+        if fusion:
+            linear(f"{prefix}.qkv_gate", 2048, 8704)
+        else:
+            for name, n in (("q_gate", 8192), ("k", 256), ("v", 256)):
+                linear(f"{prefix}.{name}", 2048, n)
+        linear(f"{prefix}.o", 4096, 2048)
+        if layer == 0:
+            linear(f"{prefix}.gate_up", 2048, 16384)
+            linear(f"{prefix}.down", 8192, 2048)
+        else:
+            linear(f"{prefix}.router", 2048, 160, quant=QuantFormat.W16A16)
+            # Uniform packed route, with exact total token-expert assignments.
+            base, remainder = divmod(16 * rows, 160)
+            for expert in range(160):
+                count = base + (expert < remainder)
+                if count:
+                    linear(f"{prefix}.expert_{expert}.gate_up", 2048, 1024, count=count)
+                    linear(f"{prefix}.expert_{expert}.down", 512, 2048, count=count)
+            linear(f"{prefix}.shared_gate_up", 2048, 1024)
+            linear(f"{prefix}.shared_down", 512, 2048)
+    linear("lm_head", 2048, 130560, count=batch)
+    return WorkloadIR(
+        workload_id="minicpm5_linear_backbone", source_id="openbmb/MiniCPM5-15B-A2.5B:official-sample",
+        config_hash=sha256_obj({"topology": topology, "batch": batch, "sequence": sequence, "fusion": fusion}),
+        execution_phase=ExecutionPhase.PREFILL, batch_size=batch, seq_len=sequence, kv_len=0,
+        chunk_size=sequence, expected_total_params=sum(op.effective_param_count for op in ops),
+        operators=tuple(ops), edges=(),
+        notes="Linear backbone diagnostic scope. Attention and non-linear execution excluded.")

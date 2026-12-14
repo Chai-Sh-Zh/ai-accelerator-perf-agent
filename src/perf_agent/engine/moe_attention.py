@@ -76,7 +76,7 @@ def decode_sequence(batch: int = 1, initial_context: int = 4096, output_tokens: 
                     alpha: float = 1.0) -> dict[str, object]:
     if isinstance(output_tokens, bool) or not isinstance(output_tokens, int) or output_tokens < 1:
         raise ValueError("output_tokens must be a positive integer")
-    if initial_context < 1 or initial_context + output_tokens > 524288:
+    if type(initial_context) is not int or initial_context < 1 or initial_context + output_tokens > 524288:
         raise ValueError("Decode exceeds the supported context window")
     steps = [decode_step(batch, initial_context + step + 1, alpha) for step in range(output_tokens)]
     cycles = math.fsum(float(step["physical_abs_lb_cycles"]) for step in steps)
