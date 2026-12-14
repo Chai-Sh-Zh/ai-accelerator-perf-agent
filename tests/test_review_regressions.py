@@ -42,7 +42,11 @@ from perf_agent.ir.workload import (
     make_two_op_subgraph_workload,
 )
 from perf_agent.orchestrator.runner import run_perf_analysis
-from perf_agent.reporting.gate_verifier import verify_gate3_narrative
+from perf_agent.reporting.gate_verifier import (
+    _UNIT_DIMENSION,
+    extract_numeric_claims,
+    verify_gate3_narrative,
+)
 from perf_agent.store.content_store import ContentAddressedStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1170,6 +1174,240 @@ class TestReviewRegressions(unittest.TestCase):
             ):
                 self.assertIsNone(hw_mod._discover_live_hw_cfg(search_parent=fake_parent))
                 self.assertIsNone(e2e_mod._discover_live_hw_cfg(search_parent=fake_parent))
+
+    # ------------------------------------------------------------------
+    # Independent Re-Review P1-1: binary_scale (Ki/K/Mi/M) no unscaled bypass
+    # ------------------------------------------------------------------
+    def test_ext_rereview_p1_1_binary_scale_no_unscaled_bypass(self) -> None:
+        reg = EvidenceRegistry()
+        ev_cyc = reg.register(
+            namespace="op_q",
+            metric_name="total_cycles",
+            value=284160.0,
+            unit="cycles",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bytes = reg.register(
+            namespace="op_q",
+            metric_name="l1_peak_bytes",
+            value=1048576.0,
+            unit="B",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_count = reg.register(
+            namespace="op_q",
+            metric_name="elem_count",
+            value=1048576.0,
+            unit="",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_ki = reg.register(
+            namespace="op_q",
+            metric_name="scaled_cycles",
+            value=277.5,
+            unit="Ki",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+
+        # Unscaled 1024x / 1048576x bypasses MUST be blocked
+        negatives = (
+            ("p1_1_cyc_ki", "Total latency is 284160 Ki.", ev_cyc.evidence_id),
+            ("p1_1_cyc_m", "Total latency is 284160 M.", ev_cyc.evidence_id),
+            ("p1_1_bytes_ki", "Buffer footprint is 1048576 Ki.", ev_bytes.evidence_id),
+            ("p1_1_ki_wrong_scale", "Scaled count is 284160 Ki.", ev_ki.evidence_id),
+        )
+        for cid, text, eid in negatives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertFalse(res.passed, f"P1-1 negative {cid!r} ({text!r}) was NOT blocked!")
+
+        # Legitimate scaled claims MUST pass
+        positives = (
+            ("ok_kib_vs_b", "Buffer footprint is 1024 KiB.", ev_bytes.evidence_id),
+            ("ok_mi_vs_unitless", "Element count is 1 Mi.", ev_count.evidence_id),
+            ("ok_ki_vs_cyc", "Total cycles is 277.50 Ki.", ev_cyc.evidence_id),
+            ("ok_ki_vs_ki", "Scaled total is 277.50 Ki.", ev_ki.evidence_id),
+            ("ok_mi_vs_ki", "Scaled total is 0.271 Mi.", ev_ki.evidence_id),
+        )
+        for cid, text, eid in positives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertTrue(res.passed, f"P1-1 positive {cid!r} falsely rejected: {res.violations}")
+
+    # ------------------------------------------------------------------
+    # Independent Re-Review P1-2: _QUANT_NUM_RE <-> _UNIT_DIMENSION parity & bytes/bytes-per-cycle blocking
+    # ------------------------------------------------------------------
+    def test_ext_rereview_p1_2_quant_regex_unit_dimension_parity_and_bytes_block(self) -> None:
+        # Automatic parity check: EVERY registered non-empty unit in _UNIT_DIMENSION MUST be extracted cleanly
+        for unit in _UNIT_DIMENSION:
+            if not unit:
+                continue
+            for sample in (f"Value is 42 {unit}.", f"Value is 42{unit}."):
+                toks = extract_numeric_claims(sample)
+                self.assertEqual(len(toks), 1, f"Expected 1 token for {sample!r}, got {toks}")
+                self.assertAlmostEqual(toks[0].value, 42.0)
+                self.assertEqual(
+                    toks[0].unit.lower(),
+                    unit,
+                    f"Extractor unit drift for {sample!r}: expected {unit!r}, got {toks[0].unit!r}",
+                )
+
+        reg = EvidenceRegistry()
+        ev_cyc = reg.register(
+            namespace="op_q",
+            metric_name="total_cycles",
+            value=284160.0,
+            unit="cycles",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bw = reg.register(
+            namespace="op_q",
+            metric_name="ddr_avg_bw",
+            value=100.28,
+            unit="B/cycle",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bytes = reg.register(
+            namespace="op_q",
+            metric_name="l1_peak_bytes",
+            value=1048576.0,
+            unit="B",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+
+        negatives = (
+            ("p1_2_bytes_vs_cyc", "Memory traffic is 284160 bytes.", ev_cyc.evidence_id),
+            ("p1_2_bytes_per_cyc_vs_cyc", "Value is 284160 bytes/cycle.", ev_cyc.evidence_id),
+            ("p1_2_bytes_vs_bw", "Traffic is 100.28 bytes.", ev_bw.evidence_id),
+            ("p1_2_byte_vs_cyc", "Traffic is 284160 byte.", ev_cyc.evidence_id),
+            ("p1_2_byte_per_cyc_vs_cyc", "Value is 284160 byte/cycle.", ev_cyc.evidence_id),
+        )
+        for cid, text, eid in negatives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertFalse(res.passed, f"P1-2 negative {cid!r} ({text!r}) was NOT blocked!")
+
+        positives = (
+            ("ok_bytes", "Buffer size is 1048576 bytes.", ev_bytes.evidence_id),
+            ("ok_bytes_per_cycle", "Average DDR bandwidth is 100.28 bytes/cycle.", ev_bw.evidence_id),
+        )
+        for cid, text, eid in positives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertTrue(res.passed, f"P1-2 positive {cid!r} falsely rejected: {res.violations}")
+
+    # ------------------------------------------------------------------
+    # Independent Re-Review P2-1: Unitless diagnosis claims bind metric keywords to evidence dims
+    # ------------------------------------------------------------------
+    def test_ext_rereview_p2_1_unitless_diagnosis_metric_keyword_binding(self) -> None:
+        reg = EvidenceRegistry()
+        ev_cyc = reg.register(
+            namespace="op_q",
+            metric_name="total_cycles",
+            value=284160.0,
+            unit="cycles",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bw = reg.register(
+            namespace="op_q",
+            metric_name="ddr_avg_bw",
+            value=100.28,
+            unit="B/cycle",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bytes = reg.register(
+            namespace="op_q",
+            metric_name="l1_peak_bytes",
+            value=1048576.0,
+            unit="B",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+
+        negatives = (
+            ("p2_1_latency_vs_bw", "Total latency is 100.28.", ev_bw.evidence_id),
+            ("p2_1_mem_vs_cyc", "Memory footprint is 284,160.", ev_cyc.evidence_id),
+            ("p2_1_util_vs_bw", "MAC utilization is 100.28.", ev_bw.evidence_id),
+            ("p2_1_util_vs_cyc", "MAC utilization is 284,160.", ev_cyc.evidence_id),
+            ("p2_1_bw_vs_cyc", "DDR bandwidth is 284,160.", ev_cyc.evidence_id),
+        )
+        for cid, text, eid in negatives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertFalse(res.passed, f"P2-1 negative {cid!r} ({text!r}) was NOT blocked!")
+
+        positives = (
+            ("ok_unitless_lat", "Total latency is 284,160.", ev_cyc.evidence_id),
+            ("ok_unitless_mem", "Memory footprint is 1,048,576.", ev_bytes.evidence_id),
+            ("ok_unitless_bw", "DDR bandwidth is 100.28.", ev_bw.evidence_id),
+        )
+        for cid, text, eid in positives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,)),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertTrue(res.passed, f"P2-1 positive {cid!r} falsely rejected: {res.violations}")
 
 
 if __name__ == "__main__":

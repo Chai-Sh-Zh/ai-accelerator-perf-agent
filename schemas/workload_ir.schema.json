@@ -2,60 +2,74 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ai-accelerator-perf-agent.local/schemas/workload_ir.schema.json",
   "title": "WorkloadIR",
-  "description": "Canonical Workload IR schema (Section 4.1) for AI Accelerator Performance Agent.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "workload_id",
-    "source_id",
-    "config_hash",
-    "execution_phase",
-    "batch_size",
-    "seq_len",
-    "kv_len",
-    "chunk_size",
-    "expected_total_params",
-    "operators",
-    "edges",
-    "moe_spec",
-    "ragged_batching_mode",
-    "t_out_tokens",
-    "extra_ddr_footprint_bytes",
-    "notes"
+  "description": "Canonical Workload IR schema (Section 4.1) for AI Accelerator Performance Agent (or Tier C missing placeholder).",
+  "oneOf": [
+    { "$ref": "#/$defs/WorkloadIRDocument" },
+    { "$ref": "#/$defs/TierCMissingPlaceholder" }
   ],
-  "properties": {
-    "workload_id": { "type": "string", "minLength": 1 },
-    "source_id": { "type": "string", "minLength": 1 },
-    "config_hash": { "type": "string", "minLength": 1 },
-    "execution_phase": {
-      "type": "string",
-      "enum": ["prefill", "chunked_prefill", "decode", "vision_encode"]
-    },
-    "batch_size": { "type": "integer", "minimum": 1 },
-    "seq_len": { "type": "integer", "minimum": 1 },
-    "kv_len": { "type": "integer", "minimum": 0 },
-    "chunk_size": { "type": ["integer", "null"], "minimum": 1 },
-    "expected_total_params": { "type": "integer", "minimum": 0 },
-    "operators": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/OperatorNode" }
-    },
-    "edges": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/TensorEdge" }
-    },
-    "moe_spec": {
-      "anyOf": [
-        { "type": "null" },
-        { "$ref": "#/$defs/MoESpec" }
-      ]
-    },
-    "ragged_batching_mode": { "type": "string", "minLength": 1 },
-    "t_out_tokens": { "type": ["integer", "null"], "minimum": 0 },
-    "extra_ddr_footprint_bytes": { "type": "integer", "minimum": 0 },
-    "notes": { "type": "string" }
-  },
   "$defs": {
+    "TierCMissingPlaceholder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing"],
+      "properties": {
+        "missing": { "const": true }
+      }
+    },
+    "WorkloadIRDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workload_id",
+        "source_id",
+        "config_hash",
+        "execution_phase",
+        "batch_size",
+        "seq_len",
+        "kv_len",
+        "chunk_size",
+        "expected_total_params",
+        "operators",
+        "edges",
+        "moe_spec",
+        "ragged_batching_mode",
+        "t_out_tokens",
+        "extra_ddr_footprint_bytes",
+        "notes"
+      ],
+      "properties": {
+        "workload_id": { "type": "string", "minLength": 1 },
+        "source_id": { "type": "string", "minLength": 1 },
+        "config_hash": { "type": "string", "minLength": 1 },
+        "execution_phase": {
+          "type": "string",
+          "enum": ["prefill", "chunked_prefill", "decode", "vision_encode"]
+        },
+        "batch_size": { "type": "integer", "minimum": 1 },
+        "seq_len": { "type": "integer", "minimum": 1 },
+        "kv_len": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": ["integer", "null"], "minimum": 1 },
+        "expected_total_params": { "type": "integer", "minimum": 0 },
+        "operators": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OperatorNode" }
+        },
+        "edges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TensorEdge" }
+        },
+        "moe_spec": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/MoESpec" }
+          ]
+        },
+        "ragged_batching_mode": { "type": "string", "minLength": 1 },
+        "t_out_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "extra_ddr_footprint_bytes": { "type": "integer", "minimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
     "EngineType": {
       "type": "string",
       "enum": [

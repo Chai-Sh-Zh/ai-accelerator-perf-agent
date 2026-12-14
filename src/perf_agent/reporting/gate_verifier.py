@@ -72,12 +72,111 @@ _IDENTIFIER_STRIP_PATTERNS = (
     re.compile(r"(?:第\s*\d+\s*步|阶段\s*\d+[A-Z]?|\d+\s*步瀑布|\d+\s*态状态机|\d+\s*道门禁|\d+\s*个\s*Slice)"),
 )
 
+_UNIT_DIMENSION: dict[str, str] = {
+    "cycles": "cycles",
+    "cyc": "cycles",
+    "c": "cycles",
+    "ki": "binary_scale",
+    "k": "binary_scale",
+    "mi": "binary_scale",
+    "m": "binary_scale",
+    "s": "time",
+    "ms": "time",
+    "us": "time",
+    "µs": "time",
+    "μs": "time",
+    "ns": "time",
+    "b": "bytes",
+    "byte": "bytes",
+    "bytes": "bytes",
+    "kb": "bytes",
+    "kib": "bytes",
+    "mb": "bytes",
+    "mib": "bytes",
+    "gb": "bytes",
+    "gib": "bytes",
+    "b/c": "bandwidth",
+    "b/cycle": "bandwidth",
+    "byte/c": "bandwidth",
+    "byte/cycle": "bandwidth",
+    "bytes/c": "bandwidth",
+    "bytes/cycle": "bandwidth",
+    "b/s": "bandwidth",
+    "byte/s": "bandwidth",
+    "bytes/s": "bandwidth",
+    "kb/s": "bandwidth",
+    "mb/s": "bandwidth",
+    "gb/s": "bandwidth",
+    "%": "ratio",
+    "pp": "ratio",
+    "ratio": "ratio",
+    "x": "multiplier",
+    "×": "multiplier",
+    "tops": "tops",
+    "mac/c": "mac_per_cycle",
+    "mac/b": "mac_per_byte",
+    "op/b": "op_per_byte",
+    "tok/s": "tok_per_s",
+    "": "unitless",
+}
+
+_TIME_TO_SECONDS: dict[str, float] = {
+    "s": 1.0,
+    "ms": 1e-3,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ns": 1e-9,
+}
+
+_BYTES_SCALE: dict[str, float] = {
+    "b": 1.0,
+    "byte": 1.0,
+    "bytes": 1.0,
+    "kb": 1e3,
+    "kib": 1024.0,
+    "mb": 1e6,
+    "mib": 1024.0 * 1024.0,
+    "gb": 1e9,
+    "gib": float(1024**3),
+}
+
+_BINARY_SCALE: dict[str, float] = {
+    "ki": 1024.0,
+    "k": 1024.0,
+    "mi": 1024.0 * 1024.0,
+    "m": 1024.0 * 1024.0,
+}
+
+_CATEGORY_ALLOWED_DIMS: dict[str, frozenset[str]] = {
+    "latency": frozenset({"cycles", "time"}),
+    "cycles": frozenset({"cycles", "time"}),
+    "bandwidth": frozenset({"bandwidth"}),
+    "traffic": frozenset({"bytes"}),
+    "memory": frozenset({"bytes"}),
+    "capacity": frozenset({"bytes"}),
+    "utilization": frozenset({"ratio", "cycles", "time"}),
+}
+
+_BANDWIDTH_TEXT_RE = re.compile(r"(?:\bbandwidth\b|带宽)", re.I)
+_LATENCY_TEXT_RE = re.compile(r"(?:\blatency\b|\btotal\s+cycles\b|总周期|时延|延迟)", re.I)
+_MEMORY_TEXT_RE = re.compile(
+    r"(?:\b(?:memory\s+footprint|buffer\s+footprint|memory\s+traffic|traffic\s+volume)\b|显存占用|内存占用|搬运量)",
+    re.I,
+)
+_UTIL_TEXT_RE = re.compile(r"(?:\b(?:mac\s+)?utilization\b|利用率)", re.I)
+
+# Automatically derive longest-first known-unit alternation from _UNIT_DIMENSION so extractor & verifier never drift.
+_KNOWN_UNITS_PATTERN = "|".join(
+    re.escape(u) for u in sorted((k for k in _UNIT_DIMENSION if k), key=len, reverse=True)
+)
+
 # Quantitative number extractor: captures optional sign, decimals, scientific notation (e.g. 1e9),
 # known units (spaced or tight), and arbitrary tight unit suffixes (e.g. 999999us, 999999B, 1234tok/s).
 _QUANT_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-    r"(?:\s*(GB/s|MB/s|KB/s|B/s|B/cycle|B/c|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|cycles|cyc|ms|us|µs|μs|ns|TOPS|MAC/c|MAC/B|OP/B|tok/s|pp|%|K|M|B|s|x|×|c)(?![A-Za-z0-9_/])"
+    rf"(?:\s*({_KNOWN_UNITS_PATTERN})(?![A-Za-z0-9_/])"
     r"|([A-Za-zµμ/]+)(?![A-Za-z0-9_/]))?",
     re.I,
 )
@@ -134,88 +233,6 @@ def _candidate_numeric_values(rec: EvidenceRecord) -> list[float]:
         if rec.interval.nominal is not None:
             vals.append(rec.interval.nominal)
     return vals
-
-
-_UNIT_DIMENSION: dict[str, str] = {
-    "cycles": "cycles",
-    "cyc": "cycles",
-    "c": "cycles",
-    "ki": "binary_scale",
-    "k": "binary_scale",
-    "mi": "binary_scale",
-    "m": "binary_scale",
-    "s": "time",
-    "ms": "time",
-    "us": "time",
-    "µs": "time",
-    "μs": "time",
-    "ns": "time",
-    "b": "bytes",
-    "bytes": "bytes",
-    "kb": "bytes",
-    "kib": "bytes",
-    "mb": "bytes",
-    "mib": "bytes",
-    "gb": "bytes",
-    "gib": "bytes",
-    "b/c": "bandwidth",
-    "b/cycle": "bandwidth",
-    "bytes/cycle": "bandwidth",
-    "b/s": "bandwidth",
-    "kb/s": "bandwidth",
-    "mb/s": "bandwidth",
-    "gb/s": "bandwidth",
-    "%": "ratio",
-    "pp": "ratio",
-    "ratio": "ratio",
-    "x": "multiplier",
-    "×": "multiplier",
-    "tops": "tops",
-    "mac/c": "mac_per_cycle",
-    "mac/b": "mac_per_byte",
-    "op/b": "op_per_byte",
-    "tok/s": "tok_per_s",
-    "": "unitless",
-}
-
-_TIME_TO_SECONDS: dict[str, float] = {
-    "s": 1.0,
-    "ms": 1e-3,
-    "us": 1e-6,
-    "µs": 1e-6,
-    "μs": 1e-6,
-    "ns": 1e-9,
-}
-
-_BYTES_SCALE: dict[str, float] = {
-    "b": 1.0,
-    "bytes": 1.0,
-    "kb": 1e3,
-    "kib": 1024.0,
-    "mb": 1e6,
-    "mib": 1024.0 * 1024.0,
-    "gb": 1e9,
-    "gib": float(1024**3),
-}
-
-_BINARY_SCALE: dict[str, float] = {
-    "ki": 1024.0,
-    "k": 1024.0,
-    "mi": 1024.0 * 1024.0,
-    "m": 1024.0 * 1024.0,
-}
-
-_CATEGORY_ALLOWED_DIMS: dict[str, frozenset[str]] = {
-    "latency": frozenset({"cycles", "time"}),
-    "cycles": frozenset({"cycles", "time"}),
-    "bandwidth": frozenset({"bandwidth"}),
-    "traffic": frozenset({"bytes"}),
-    "memory": frozenset({"bytes"}),
-    "capacity": frozenset({"bytes"}),
-    "utilization": frozenset({"ratio", "cycles", "time"}),
-}
-
-_BANDWIDTH_TEXT_RE = re.compile(r"(?:\bbandwidth\b|带宽)", re.I)
 
 
 def _unit_dim(unit: str) -> str:
@@ -289,15 +306,18 @@ def _token_matches_evidence(
                     return True
 
         elif tok_dim == "binary_scale":
-            if rec_dim not in {"cycles", "bytes", "unitless"}:
+            if rec_dim not in {"cycles", "bytes", "unitless", "binary_scale"}:
                 continue
             scale = _BINARY_SCALE[unit_low]
-            rec_scale = _BYTES_SCALE[rec_unit_low] if rec_dim == "bytes" else 1.0
+            if rec_dim == "bytes":
+                rec_scale = _BYTES_SCALE[rec_unit_low]
+            elif rec_dim == "binary_scale":
+                rec_scale = _BINARY_SCALE[rec_unit_low]
+            else:
+                rec_scale = 1.0
             for ev_val in ev_vals:
                 ev_canon = ev_val * rec_scale
                 if abs(tok.value * scale - ev_canon) <= (half_ulp * scale + 1e-6):
-                    return True
-                if abs(tok.value - ev_canon) <= (half_ulp + 1e-6):
                     return True
 
         elif tok_dim == "cycles":
@@ -317,7 +337,7 @@ def _token_matches_evidence(
                 continue
 
             def _bw_to_bytes_per_sec(val: float, u: str) -> float:
-                if u in {"b/c", "b/cycle", "bytes/cycle"}:
+                if u in {"b/c", "b/cycle", "byte/c", "byte/cycle", "bytes/c", "bytes/cycle"}:
                     return val * cycles_per_second
                 if u == "gb/s":
                     return val * 1e9
@@ -325,7 +345,7 @@ def _token_matches_evidence(
                     return val * 1e6
                 if u == "kb/s":
                     return val * 1e3
-                return val  # b/s
+                return val  # b/s, byte/s, bytes/s
 
             tok_bps = _bw_to_bytes_per_sec(tok.value, unit_low)
             tol_bps = _bw_to_bytes_per_sec(half_ulp, unit_low) + 1e-3
@@ -454,6 +474,48 @@ def verify_gate3_narrative(
                 violations.append(
                     f"Gate3[{item_id}]: bandwidth claim requires bandwidth evidence, got dimensions {sorted(cited_dims)}."
                 )
+
+            # For default category='diagnosis' claims containing unitless numbers, also bind
+            # explicit latency / memory / utilization wording against cited evidence dimensions.
+            has_unitless = any(tok.unit == "" for tok in extracted_tokens)
+            if not is_rec and has_unitless:
+                if (
+                    _LATENCY_TEXT_RE.search(text)
+                    and not (cited_dims & {"cycles", "time"})
+                    and not any(
+                        any(k in rec.metric_name.lower() for k in ("cycle", "latency", "time"))
+                        for rec in cited_recs
+                    )
+                ):
+                    violations.append(
+                        f"Gate3[{item_id}]: latency claim with unitless number requires cycles/time evidence, "
+                        f"got dimensions {sorted(cited_dims)}."
+                    )
+                if (
+                    _MEMORY_TEXT_RE.search(text)
+                    and "bytes" not in cited_dims
+                    and not any(
+                        any(k in rec.metric_name.lower() for k in ("byte", "traffic", "footprint", "mem"))
+                        for rec in cited_recs
+                    )
+                ):
+                    violations.append(
+                        f"Gate3[{item_id}]: memory/traffic claim with unitless number requires bytes evidence, "
+                        f"got dimensions {sorted(cited_dims)}."
+                    )
+                if (
+                    _UTIL_TEXT_RE.search(text)
+                    and not re.search(r"\bN/A\b", text, re.I)
+                    and "ratio" not in cited_dims
+                    and not any(
+                        any(k in rec.metric_name.lower() for k in ("pct", "util", "eta", "ratio", "eff"))
+                        for rec in cited_recs
+                    )
+                ):
+                    violations.append(
+                        f"Gate3[{item_id}]: utilization claim with unitless number requires ratio/utilization evidence, "
+                        f"got dimensions {sorted(cited_dims)}."
+                    )
 
         # 2. Optimality wording guard (D6)
         if optimality_level != OptimalityLevel.EXACT_GLOBAL:

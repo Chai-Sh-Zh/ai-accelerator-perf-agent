@@ -81,6 +81,18 @@ def _validate_node(
             errors.append(f"{path}: value {instance!r} failed all anyOf branches")
         return
 
+    if "oneOf" in schema:
+        branches = schema["oneOf"]
+        matched = 0
+        for branch in branches:
+            sub_errors: list[str] = []
+            _validate_node(instance, branch, root, path, sub_errors)
+            if not sub_errors:
+                matched += 1
+        if matched != 1:
+            errors.append(f"{path}: value matched {matched} oneOf branches (expected exactly 1)")
+        return
+
     if "type" in schema:
         allowed = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not any(_matches_json_type(instance, t) for t in allowed):

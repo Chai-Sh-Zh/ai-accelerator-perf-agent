@@ -2,63 +2,77 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ai-accelerator-perf-agent.local/schemas/hardware_performance_ir.schema.json",
   "title": "HardwarePerformanceIR",
-  "description": "3-Track isolated Hardware Performance IR schema (Section 4.2).",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "profile_id",
-    "display_name",
-    "deployment_status",
-    "evidence_type",
-    "hw_cfg_commit_sha",
-    "hw_cfg_source_path",
-    "hw_cfg_files_sha256",
-    "theoretical_peak",
-    "configured_spec",
-    "measured_effective",
-    "tier_b_assumptions",
-    "tae_efficiency",
-    "hsu_spec",
-    "esu_spec",
-    "address_map_regions",
-    "pending_items",
-    "reference_only"
+  "description": "3-Track isolated Hardware Performance IR schema (Section 4.2) (or Tier C missing placeholder).",
+  "oneOf": [
+    { "$ref": "#/$defs/HardwarePerformanceIRDocument" },
+    { "$ref": "#/$defs/TierCMissingPlaceholder" }
   ],
-  "properties": {
-    "profile_id": { "type": "string", "minLength": 1 },
-    "display_name": { "type": "string", "minLength": 1 },
-    "deployment_status": {
-      "type": "string",
-      "enum": ["CONFIRMED", "CANDIDATE", "CONFLICTED", "UNKNOWN"]
-    },
-    "evidence_type": { "$ref": "#/$defs/EvidenceType" },
-    "hw_cfg_commit_sha": { "type": "string", "minLength": 1 },
-    "hw_cfg_source_path": { "type": "string" },
-    "hw_cfg_files_sha256": {
+  "$defs": {
+    "TierCMissingPlaceholder": {
       "type": "object",
-      "additionalProperties": { "type": "string" }
-    },
-    "theoretical_peak": { "$ref": "#/$defs/TheoreticalPeakTrack" },
-    "configured_spec": { "$ref": "#/$defs/ConfiguredSpecTrack" },
-    "measured_effective": { "$ref": "#/$defs/MeasuredEffectiveTrack" },
-    "tier_b_assumptions": { "$ref": "#/$defs/TierBAssumptions" },
-    "tae_efficiency": { "$ref": "#/$defs/TaeEfficiencyModel" },
-    "hsu_spec": { "$ref": "#/$defs/HsuSpec" },
-    "esu_spec": { "$ref": "#/$defs/EsuSpec" },
-    "address_map_regions": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": { "type": "integer" }
+      "additionalProperties": false,
+      "required": ["missing"],
+      "properties": {
+        "missing": { "const": true }
       }
     },
-    "pending_items": {
-      "type": "array",
-      "items": { "type": "object" }
+    "HardwarePerformanceIRDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "display_name",
+        "deployment_status",
+        "evidence_type",
+        "hw_cfg_commit_sha",
+        "hw_cfg_source_path",
+        "hw_cfg_files_sha256",
+        "theoretical_peak",
+        "configured_spec",
+        "measured_effective",
+        "tier_b_assumptions",
+        "tae_efficiency",
+        "hsu_spec",
+        "esu_spec",
+        "address_map_regions",
+        "pending_items",
+        "reference_only"
+      ],
+      "properties": {
+        "profile_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string", "minLength": 1 },
+        "deployment_status": {
+          "type": "string",
+          "enum": ["CONFIRMED", "CANDIDATE", "CONFLICTED", "UNKNOWN"]
+        },
+        "evidence_type": { "$ref": "#/$defs/EvidenceType" },
+        "hw_cfg_commit_sha": { "type": "string", "minLength": 1 },
+        "hw_cfg_source_path": { "type": "string" },
+        "hw_cfg_files_sha256": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "theoretical_peak": { "$ref": "#/$defs/TheoreticalPeakTrack" },
+        "configured_spec": { "$ref": "#/$defs/ConfiguredSpecTrack" },
+        "measured_effective": { "$ref": "#/$defs/MeasuredEffectiveTrack" },
+        "tier_b_assumptions": { "$ref": "#/$defs/TierBAssumptions" },
+        "tae_efficiency": { "$ref": "#/$defs/TaeEfficiencyModel" },
+        "hsu_spec": { "$ref": "#/$defs/HsuSpec" },
+        "esu_spec": { "$ref": "#/$defs/EsuSpec" },
+        "address_map_regions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": { "type": "integer" }
+          }
+        },
+        "pending_items": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "reference_only": { "type": "boolean" }
+      }
     },
-    "reference_only": { "type": "boolean" }
-  },
-  "$defs": {
     "EvidenceType": {
       "type": "string",
       "enum": [

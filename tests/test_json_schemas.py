@@ -112,6 +112,40 @@ class TestJsonSchemasDraft202012(unittest.TestCase):
             self.assertFalse(jsonschema.Draft202012Validator(wl_schema).is_valid(bad_wl))
             self.assertFalse(jsonschema.Draft202012Validator(rm_schema).is_valid(bad_rm))
 
+    def test_tier_c_partial_missing_placeholders_validate_cleanly(self) -> None:
+        """P2-3: Tier C PARTIAL delivery bundles with {"missing": true} placeholders satisfy Draft 2020-12."""
+        wl = make_q_gate_proj_workload(seq_len=128, quant_format=QuantFormat.W4A16_RAW)
+        mp = MappingIR(
+            mapping_id="m_tier_c",
+            operator_mappings=(OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, cur_wl, cur_hw in (
+                ("missing_wl", None, self.hw),
+                ("missing_hw", wl, None),
+            ):
+                out_dir = Path(tmp) / label
+                run = run_perf_analysis(
+                    workload=cur_wl,
+                    hw=cur_hw,
+                    mapping=mp,
+                    run_mode=RunMode.OFFICIAL,
+                    store_root=Path(tmp) / f"store_{label}",
+                    output_dir=out_dir,
+                )
+                self.assertIsNotNone(run.bundle)
+                for schema_name in SCHEMA_FILES:
+                    payload = json.loads((out_dir / f"{schema_name}.json").read_text(encoding="utf-8"))
+                    self._assert_artifact_valid(schema_name, payload)
+
+        # Invalid missing placeholders must still be rejected
+        for sname in ("workload_ir", "hardware_performance_ir"):
+            schema = load_ir_schema(sname)
+            for bad_placeholder in ({"missing": False}, {"missing": True, "extra": 1}):
+                self.assertTrue(len(validate_against_schema(bad_placeholder, schema)) > 0)
+                if jsonschema is not None:
+                    self.assertFalse(jsonschema.Draft202012Validator(schema).is_valid(bad_placeholder))
+
 
 if __name__ == "__main__":
     unittest.main()
