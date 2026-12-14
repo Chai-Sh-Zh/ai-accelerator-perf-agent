@@ -67,6 +67,10 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     for name, content in {"summary.md": summary, "analysis.html": html}.items():
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
+    if include_linear_diagnostics:
+        for artifact in sorted((output_dir / "linear_diagnostics").rglob("*")):
+            if artifact.is_file():
+                hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
     manifest = {"artifact_sha256": hashes, "config_hash": t.config_hash,
                 "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, "deterministic_signature": sha256_obj(hashes)}
     (output_dir / "inventory_manifest.json").write_text(canonical_json(manifest), encoding="utf-8")
@@ -82,7 +86,7 @@ def deliver_linear_diagnostics(output_dir: Path) -> list[dict[str, object]]:
         mapping = MappingIR(
             mapping_id=f"minicpm5_linear_qkv_fusion_{int(fused)}",
             enable_auto_retile=True,
-            operator_mappings=tuple(OperatorMapping(op_id=op.op_id, s_tile=64, k_tile=512)
+            operator_mappings=tuple(OperatorMapping(op_id=op.op_id)
                                     for op in workload.operators))
         mapping, _ = auto_retile_mapping(workload, hw, mapping)
         output = run_perf_analysis(

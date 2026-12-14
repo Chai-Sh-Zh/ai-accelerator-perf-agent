@@ -13,11 +13,17 @@ def verify_reference(repository: Path) -> dict[str, object]:
     except (OSError, subprocess.SubprocessError) as error:
         return {"status": "BLOCKED", "expected_commit": PINNED_COMMIT,
                 "baseline_passed": False, "alignment_passed": False,
-                "error": str(error)}
+                "error": type(error).__name__}
 
 
 def _verify_reference(repository: Path) -> dict[str, object]:
     """Fail explicitly on provenance mismatch before executing reference code."""
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=repository,
+                          capture_output=True, text=True, check=True, timeout=15).stdout.strip()
+    if Path(root).resolve() != repository.resolve() or not (repository / "engine/arch_engine.ts").is_file():
+        return {"status": "BLOCKED", "expected_commit": PINNED_COMMIT,
+                "baseline_passed": False, "alignment_passed": False,
+                "error": "Reference root or engine missing"}
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repository,
                             capture_output=True, text=True, check=True, timeout=15).stdout.strip()
     dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
@@ -32,4 +38,4 @@ def _verify_reference(repository: Path) -> dict[str, object]:
     return {"status": "BASELINE_PASSED" if passed else "BASELINE_FAILED",
             "expected_commit": PINNED_COMMIT, "actual_commit": commit,
             "baseline_passed": passed, "alignment_passed": False,
-            "stdout": baseline.stdout, "stderr": baseline.stderr}
+            "checks_passed": 257 if passed else None, "returncode": baseline.returncode}

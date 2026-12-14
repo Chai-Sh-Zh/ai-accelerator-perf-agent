@@ -23,8 +23,8 @@
 ### P2 文档近似值与精确离散口径存在差异
 
 - Prefill 精确因果三角 S(S+1) 得到 1,035.796416 ms，文档使用 S² 近似得到约 1,035.68 ms。
-- Decode 128 步包含 L0+1 至 L0+128，计入 KV 写回、Embedding 单行读取与 logits 外部输出，累计下界为 1,424.308256 ms。文档列值为 1,423.99 ms。
-- B=16、context=4097 的 DDR 下界为 64.037928 ms，文档约值为 64.00 ms。
+- Decode 的 context 表示 Attention 总长度，历史 KV 读取 context-1，新 KV 写入一次。修复双计后，128 步完整外部 DDR 下界为 1,424.279584 ms。方案核心口径仅计权重和历史 KV 读，约为 1,423.99 ms。此前 1,424.308256 ms 包含双计错误。
+- B=16、context=4097 的 DDR 下界已相应移除当前 token 的重复读取。
 
 保留精确计数，后续验收需要按相同工作量口径比较。
 
@@ -35,7 +35,7 @@ alpha 表示支持专家集收缩到 ceil(160/alpha)，最小 16。真实路由�
 ## 验证
 
 - 原有 55 项 unittest 通过。
-- 新增 5 项 regression 测试通过，覆盖参数/体积、路由守恒、逐步流量、输入边界、交付字节确定性。
+- 当前全量 66 项 unittest 通过，包含 55 项原有测试及 11 项 MiniCPM5 测试。
 - ruff check src tests 通过。
 - 本地 ArchEva 257/257 检查通过，其 SHA 与方案锁定值有差异。
 
@@ -48,6 +48,30 @@ alpha 表示支持专家集收缩到 ceil(160/alpha)，最小 16。真实路由�
 - 可选参考版本检查在 SHA 不匹配、工作区存在已跟踪修改、Git 失败、目录缺失或执行超时时返回 BLOCKED。在固定版本上才执行 257 项基线检查，16 算子对齐结果始终保留未通过状态。
 - 已实际运行带线性诊断及参考校验的 minicpm5 入口，顶层裁决为 PARTIAL。
 - 本轮未实现 M2 DES、全量扫描或 Ragged 优化。上述 P1 缺口仍未关闭，M1b 整体验收仍未通过。
+
+## 外部完成情况 review 复核与系统性 review
+
+复核对象为 phase-1b-m1b-completion-review.md，基线 fd7082f。认可其 M1b 暂不可签收结论。以下按报告 F 编号记录实际状态。
+
+| 意见 | 复核与修复结果 |
+| --- | --- |
+| F1 / P0 | 成立。完整异构 DAG、MoESpec、驻留策略、七位融合及预测闭环仍未完成。 |
+| F2 / P0 | 正式交付管线缺口成立。inventory 是独立盘点格式，对其套用正式 IR schema 的错误数不能视作该格式的校验结果。正式 M1b 交付仍待完成。 |
+| F3 / P0 | 成立。版本门禁保留，16 算子消融和 OracleDiffReport 尚未实现，参考锁定提交不可用。 |
+| F4 / P0 | 部分修复。Prefill 新增 chunk_size、逐块期望权重读取、历史 KV 读取、KV 写、Embedding、最终 logits 与 DDR 物理下界。完整片上三级账本仍待接通。 |
+| F5 / P1 | 已修复当前 token KV 双计，并新增 past_kv_len 和方案核心 DDR 口径。精确回归覆盖累计值。 |
+| F6 / P1 | 已修复归约漏乘 28 层及 L1 读写双腿，账本新增独立 split_kv_l1 读写项。全算子 L1/L0 账本仍有 F1 缺口。 |
+| F7 / P1 | 部分修复。Dense/Shared 的 gate 和 up 拆分，移除固定 k_tile=512，交由容量 retile。真实边、MoESpec 和驻留仍待完成，线性诊断 Gate 通过仅代表子集。 |
+| F8 / P1 | 部分修复。解析函数接受 HardwarePerformanceIR，峰值、带宽、频率、Slice 分区和行对齐从硬件推导，alpha 限为 [1,10]。拓扑仍固定官方样本，直方图仍属代表性计数。 |
+| F9 / P1 | 已覆盖所有诊断目录文件的顶层哈希。参考检查增加仓库根目录及 engine 文件校验，输出结构化检查数量和返回码，异常仅记录类型。正式 ContentAddressedStore 主交付仍待 F2。 |
+| F10 / P2 | 已更新测试数量与 Decode 错误说明。 |
+| F11 / P2 | 已新增 causal_diagonal_included 元数据。 |
+| F12 / P2 | 增加物理计数、硬件缩放、CLI 诊断、全部交付文件哈希、诊断五份 schema、alpha 上界及三档单调性测试。 |
+| F13 / P2 | 两处测试发现辅助函数增加 .git 或 SNAPSHOT_MANIFEST.json 标识检查。 |
+
+系统性检查覆盖输入边界、参数作用域、因果计数、外部流量、归约层级、硬件缩放、映射选择、参考来源、产物哈希和原有测试回归。常规与 yaml/jinja2/jsonschema 同时禁用路径均通过 66 项测试。ruff 与 git diff --check 通过。主 CLI 含诊断和参考校验实际执行成功，顶层 PARTIAL，参考 BLOCKED。
+
+残留 P0 为 F1、F2、F3，以及 F4 完整片上账本集成。此轮修复尚未满足用户要求的全部认可意见闭环，M1b 签收状态继续为 FAIL。
 
 ## 重放
 

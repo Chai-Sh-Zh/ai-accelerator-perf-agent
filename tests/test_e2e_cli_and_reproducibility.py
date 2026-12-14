@@ -18,6 +18,7 @@ def _safe_is_hw_cfg_repo(cand: Path) -> bool:
     try:
         return (
             cand.is_dir()
+            and ((cand / ".git").exists() or (cand / "SNAPSHOT_MANIFEST.json").exists())
             and (cand / "hardware_spec.h").exists()
             and (cand / "tools" / "check.sh").exists()
         )

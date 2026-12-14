@@ -49,6 +49,8 @@ class MiniCPM5Tests(unittest.TestCase):
                 decode_sequence(initial_context=context)
         self.assertGreater(prefill_bound()["compute_lb_ms"], 1035)
         self.assertGreater(decode_step(16, 4097)["ddr_lb_cycles"] / 1e6, 64)
+        with self.assertRaises(ValueError):
+            routing_summary(16, 10.01)
 
     def test_delivery_determinism(self):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
@@ -74,13 +76,73 @@ class MiniCPM5Tests(unittest.TestCase):
 
         from perf_agent.audit_harness.arch_model_diff_harness import verify_reference
 
-        with patch("perf_agent.audit_harness.arch_model_diff_harness.subprocess.run") as run:
-            run.side_effect = [CompletedProcess([], 0, "wrong-sha\n", ""),
+        with tempfile.TemporaryDirectory() as directory, patch("perf_agent.audit_harness.arch_model_diff_harness.subprocess.run") as run:
+            repository = Path(directory)
+            (repository / "engine").mkdir()
+            (repository / "engine/arch_engine.ts").touch()
+            run.side_effect = [CompletedProcess([], 0, str(repository), ""),
+                               CompletedProcess([], 0, "wrong-sha\n", ""),
                                CompletedProcess([], 0, "", "")]
-            report = verify_reference(Path("."))
+            report = verify_reference(repository)
             self.assertEqual(report["status"], "BLOCKED")
             self.assertFalse(report["alignment_passed"])
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 3)
+
+    def test_physical_accounting_regressions(self):
+        step = decode_step(1, 4097)
+        self.assertEqual(step["kv_read_bytes"], 28672 * 4096)
+        self.assertEqual(step["split_kv"]["partial_output_lse_bytes"], 1863680)
+        self.assertEqual(step["split_kv"]["reduction_l1_transfer_lb_cycles"], 3640)
+        self.assertAlmostEqual(decode_sequence()["total_physical_abs_lb_ms"], 1424.279584)
+        short = prefill_bound(sequence=1)
+        self.assertGreater(short["ddr_lb_cycles"], short["compute_lb_cycles"])
+        full = prefill_bound()
+        chunked = prefill_bound(chunk_size=128)
+        self.assertGreater(chunked["ddr_lb_cycles"], full["ddr_lb_cycles"])
+        self.assertTrue(full["causal_diagonal_included"])
+        for result in (short, full, chunked):
+            self.assertEqual(result["physical_abs_lb_cycles"],
+                             max(result["compute_lb_cycles"], result["ddr_lb_cycles"]))
+
+    def test_hardware_scaling(self):
+        from dataclasses import replace
+
+        from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+
+        hw = load_hardware_performance_ir()
+        slower = replace(hw, theoretical_peak=replace(hw.theoretical_peak, clock_ghz=0.5,
+                                                     ddr_bw_bytes_per_cycle=64))
+        self.assertAlmostEqual(decode_step(1, 4097, hw=slower)["ddr_lb_cycles"],
+                               2 * decode_step(1, 4097, hw=hw)["ddr_lb_cycles"])
+        self.assertAlmostEqual(prefill_bound(hw=slower)["compute_lb_ms"],
+                               2 * prefill_bound(hw=hw)["compute_lb_ms"])
+
+    def test_cli_diagnostic_manifest_and_layout(self):
+        import json
+
+        from perf_agent.cli import main
+        from perf_agent.ir.base import sha256_bytes
+        from perf_agent.ir.schema_validator import SCHEMA_FILES, load_ir_schema, validate_against_schema
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(main(["minicpm5", "--out-dir", directory, "--linear-diagnostics"]), 0)
+            root = Path(directory)
+            manifest = json.loads((root / "inventory_manifest.json").read_text())
+            hashes = manifest["artifact_sha256"]
+            files = {path.relative_to(root).as_posix() for path in root.rglob("*")
+                     if path.is_file() and path.name != "inventory_manifest.json"}
+            self.assertEqual(set(hashes), files)
+            for name, digest in hashes.items():
+                self.assertEqual(sha256_bytes((root / name).read_bytes()), digest)
+            for variant in ("qkv_fused", "qkv_unfused"):
+                bundle = root / "linear_diagnostics" / variant
+                for schema_name, schema_file in SCHEMA_FILES.items():
+                    artifact = bundle / schema_file.replace(".schema", "")
+                    self.assertEqual(validate_against_schema(json.loads(artifact.read_text()),
+                                                           load_ir_schema(schema_name)), [])
+        values = [decode_step(16, 4097, alpha)["ddr_lb_cycles"] for alpha in (1, 2, 3.5)]
+        self.assertGreater(values[0], values[1])
+        self.assertGreater(values[1], values[2])
 
     def test_reference_missing_checkout_is_reported(self):
         from perf_agent.audit_harness.arch_model_diff_harness import verify_reference

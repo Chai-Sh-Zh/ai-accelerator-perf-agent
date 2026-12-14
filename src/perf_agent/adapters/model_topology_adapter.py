@@ -59,10 +59,10 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
     ops = []
     rows = batch * sequence
 
-    def linear(name, k, n, *, count=rows, params=None, quant=QuantFormat.W4A16_G128_SCALE):
+    def linear(name, k, n, *, count=rows, quant=QuantFormat.W4A16_G128_SCALE):
         ops.append(OperatorNode(op_id=name, op_type="linear", engine_hint=EngineType.TAE,
                                 quant_format=quant, m_tokens=count, k_dim=k, n_dim=n,
-                                param_count=k * n if params is None else params))
+                                param_count=k * n))
 
     for layer in range(28):
         prefix = f"layer_{layer:02d}"
@@ -73,7 +73,8 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
                 linear(f"{prefix}.{name}", 2048, n)
         linear(f"{prefix}.o", 4096, 2048)
         if layer == 0:
-            linear(f"{prefix}.gate_up", 2048, 16384)
+            linear(f"{prefix}.gate_proj", 2048, 8192)
+            linear(f"{prefix}.up_proj", 2048, 8192)
             linear(f"{prefix}.down", 8192, 2048)
         else:
             linear(f"{prefix}.router", 2048, 160, quant=QuantFormat.W16A16)
@@ -84,7 +85,8 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
                 if count:
                     linear(f"{prefix}.expert_{expert}.gate_up", 2048, 1024, count=count)
                     linear(f"{prefix}.expert_{expert}.down", 512, 2048, count=count)
-            linear(f"{prefix}.shared_gate_up", 2048, 1024)
+            linear(f"{prefix}.shared_gate_proj", 2048, 512)
+            linear(f"{prefix}.shared_up_proj", 2048, 512)
             linear(f"{prefix}.shared_down", 512, 2048)
     linear("lm_head", 2048, 130560, count=batch)
     return WorkloadIR(
