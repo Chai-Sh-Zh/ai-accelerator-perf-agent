@@ -7,6 +7,7 @@ from perf_agent.adapters.model_topology_adapter import build_linear_workload, lo
 from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.engine.moe_attention import decode_sequence, decode_step, prefill_bound
 from perf_agent.ir.base import ResultVerdict, RunMode, canonical_json, sha256_bytes, sha256_obj
+from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.mapping import MappingIR, OperatorMapping
 from perf_agent.orchestrator.runner import run_perf_analysis
 
@@ -23,8 +24,8 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         "result_verdict": "PARTIAL", "run_mode": "scenario",
         "watermark": "SCENARIO_ASSUMED", "coverage_tag": "extrapolated",
         "assumption_overrides": assumptions,
-        "prefill": prefill_bound(), "decode": decode_sequence(),
-        "batch16_smoke": [decode_step(16, 4097, alpha) for alpha in (1.0, 2.0, 3.5)],
+        "prefill": prefill_bound(hw=hw), "decode": decode_sequence(hw=hw),
+        "batch16_smoke": [decode_step(16, 4097, alpha, hw=hw) for alpha in (1.0, 2.0, 3.5)],
         "unresolved_items": [
             "Full operator prediction pipeline, seven fusion switches and capacity budgets pending",
             "Tier 0 sixteen-case deterministic ablation alignment pending",
@@ -37,7 +38,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
 
         result["tier0_reference"] = verify_reference(reference_dir)
     if include_linear_diagnostics:
-        result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics")
+        result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics", hw=hw)
     workload = {"model": "openbmb/MiniCPM5-15B-A2.5B", "topology": t,
                 "config_hash": t.config_hash, "total_parameters": t.parameter_groups(),
                 "active_parameters": t.parameter_groups(active=True),
@@ -69,7 +70,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         hashes[name] = sha256_bytes(content.encode())
     if include_linear_diagnostics:
         for artifact in sorted((output_dir / "linear_diagnostics").rglob("*")):
-            if artifact.is_file():
+            if artifact.is_file() and artifact.suffix in {".json", ".html", ".md"}:
                 hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
     manifest = {"artifact_sha256": hashes, "config_hash": t.config_hash,
                 "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, "deterministic_signature": sha256_obj(hashes)}
@@ -77,9 +78,10 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     return result
 
 
-def deliver_linear_diagnostics(output_dir: Path) -> list[dict[str, object]]:
+def deliver_linear_diagnostics(output_dir: Path, *,
+                               hw: HardwarePerformanceIR | None = None) -> list[dict[str, object]]:
     """Run the linear subset through the existing typed pipeline and gates."""
-    hw = load_hardware_performance_ir()
+    hw = hw or load_hardware_performance_ir()
     reports = []
     for fused in (False, True):
         workload = build_linear_workload(sequence=1, fusion=fused)

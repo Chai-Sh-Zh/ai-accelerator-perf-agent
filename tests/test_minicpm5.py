@@ -39,7 +39,7 @@ class MiniCPM5Tests(unittest.TestCase):
         for tokens in (0, -1, True, 1.5):
             with self.assertRaises(ValueError):
                 routing_summary(tokens)
-        for alpha in (0, float("nan"), float("inf")):
+        for alpha in (True, False, 0, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
                 routing_summary(1, alpha)
         with self.assertRaises(ValueError):
@@ -102,7 +102,9 @@ class MiniCPM5Tests(unittest.TestCase):
         self.assertTrue(full["causal_diagonal_included"])
         for result in (short, full, chunked):
             self.assertEqual(result["physical_abs_lb_cycles"],
-                             max(result["compute_lb_cycles"], result["ddr_lb_cycles"]))
+                             max(result["compute_lb_cycles"], result["mandatory_ddr_lb_cycles"]))
+        self.assertEqual(full["physical_abs_lb_cycles"], chunked["physical_abs_lb_cycles"])
+        self.assertGreater(chunked["chunk_policy_lb_cycles"], chunked["physical_abs_lb_cycles"])
 
     def test_hardware_scaling(self):
         from dataclasses import replace
@@ -117,6 +119,39 @@ class MiniCPM5Tests(unittest.TestCase):
         self.assertAlmostEqual(prefill_bound(hw=slower)["compute_lb_ms"],
                                2 * prefill_bound(hw=hw)["compute_lb_ms"])
 
+    def test_inventory_forwards_loaded_hardware(self):
+        from unittest.mock import patch
+
+        from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+
+        hw = load_hardware_performance_ir()
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "perf_agent.orchestrator.minicpm5.load_hardware_performance_ir", return_value=hw
+        ), patch("perf_agent.orchestrator.minicpm5.prefill_bound", return_value={}) as prefill, patch(
+            "perf_agent.orchestrator.minicpm5.decode_sequence", return_value={}
+        ) as decode, patch("perf_agent.orchestrator.minicpm5.decode_step", return_value={}) as step:
+            deliver_minicpm5(Path(directory))
+            prefill.assert_called_once_with(hw=hw)
+            decode.assert_called_once_with(hw=hw)
+            self.assertEqual(step.call_count, 3)
+            self.assertTrue(all(call.kwargs["hw"] is hw for call in step.call_args_list))
+
+    def test_hw_discovery_ignores_unrelated_checkouts(self):
+        from unittest.mock import patch
+
+        from test_e2e_cli_and_reproducibility import _discover_live_hw_cfg as e2e_discover
+        from test_hw_cfg_adapter import _discover_live_hw_cfg as hw_discover
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
+            parent = Path(directory)
+            old = parent / "hk353-hw-282d"
+            (old / "tools").mkdir(parents=True)
+            (old / ".git").mkdir()
+            (old / "hardware_spec.h").touch()
+            (old / "tools/check.sh").touch()
+            self.assertIsNone(e2e_discover(parent))
+            self.assertIsNone(hw_discover(parent))
+
     def test_cli_diagnostic_manifest_and_layout(self):
         import json
 
@@ -124,13 +159,17 @@ class MiniCPM5Tests(unittest.TestCase):
         from perf_agent.ir.base import sha256_bytes
         from perf_agent.ir.schema_validator import SCHEMA_FILES, load_ir_schema, validate_against_schema
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as replay:
             self.assertEqual(main(["minicpm5", "--out-dir", directory, "--linear-diagnostics"]), 0)
+            self.assertEqual(main(["minicpm5", "--out-dir", replay, "--linear-diagnostics"]), 0)
             root = Path(directory)
+            self.assertEqual((root / "inventory_manifest.json").read_bytes(),
+                             (Path(replay) / "inventory_manifest.json").read_bytes())
             manifest = json.loads((root / "inventory_manifest.json").read_text())
             hashes = manifest["artifact_sha256"]
             files = {path.relative_to(root).as_posix() for path in root.rglob("*")
-                     if path.is_file() and path.name != "inventory_manifest.json"}
+                     if path.is_file() and path.suffix in {".json", ".md", ".html"}
+                     and path.name != "inventory_manifest.json"}
             self.assertEqual(set(hashes), files)
             for name, digest in hashes.items():
                 self.assertEqual(sha256_bytes((root / name).read_bytes()), digest)

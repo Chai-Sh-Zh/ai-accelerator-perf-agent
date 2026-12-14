@@ -44,13 +44,6 @@ def _discover_live_hw_cfg(search_parent: Path | None = None) -> Path | None:
         cand = repo_parent / preferred_name
         if _safe_is_hw_cfg_repo(cand):
             return cand
-    try:
-        entries = sorted(repo_parent.iterdir())
-    except OSError:
-        return None
-    for cand in entries:
-        if _safe_is_hw_cfg_repo(cand):
-            return cand
     return None
 
 

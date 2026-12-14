@@ -13,7 +13,7 @@ def routing_summary(tokens: int, alpha: float = 1.0, *,
                     hw: HardwarePerformanceIR | None = None) -> dict[str, object]:
     if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
         raise ValueError("tokens must be a positive integer")
-    if not math.isfinite(alpha) or not 1 <= alpha <= 10:
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not 1 <= alpha <= 10:
         raise ValueError("alpha must be finite and within [1, 10]")
     t = load_minicpm5_topology()
     # A capped concentrated support gives a reproducible parametric skew boundary.
@@ -137,10 +137,18 @@ def prefill_bound(batch: int = 1, sequence: int = 4096, *,
     attention = (batch * t.layers * t.query_heads * t.head_dim * sequence * (sequence + 1)
                  / peak.core_tae_peak_macs(QuantFormat.W16A16))
     compute = linear + attention
+    # Weight reloads and historical KV reads depend on the selected chunk policy.
+    full_route = routing_summary(batch * sequence, alpha, hw=hw)
+    mandatory_weights = (t.weight_bytes(active=True) - groups["routed"] * 0.515625
+                         + groups["routed"] / t.top_k * 0.515625 * full_route["expected_unique_experts"])
+    mandatory_ddr = mandatory_weights + logical["KV_write"] + logical["embedding"] + logical["logits"]
+    physical = max(compute, mandatory_ddr / peak.ddr_bw_bytes_per_cycle)
     return {"linear_lb_cycles": linear, "attention_lb_cycles": attention,
             "compute_lb_cycles": compute, "compute_lb_ms": compute / (peak.clock_ghz * 1e6),
-            "ddr_lb_cycles": ddr, "physical_abs_lb_cycles": max(compute, ddr),
-            "physical_abs_lb_ms": max(compute, ddr) / (peak.clock_ghz * 1e6),
+            "ddr_lb_cycles": ddr, "physical_abs_lb_cycles": physical,
+            "physical_abs_lb_ms": physical / (peak.clock_ghz * 1e6),
+            "chunk_policy_lb_cycles": max(compute, ddr),
+            "mandatory_ddr_lb_cycles": mandatory_ddr / peak.ddr_bw_bytes_per_cycle,
             "chunk_size": chunk_size, "causal_diagonal_included": True,
             "traffic_scope": "mandatory external DDR lower bound",
             "traffic_ledger": {"logical": logical, "physical_memory": {"DDR_read": read, "DDR_write": write},

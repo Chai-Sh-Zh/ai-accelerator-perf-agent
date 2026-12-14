@@ -73,6 +73,14 @@ alpha 表示支持专家集收缩到 ceil(160/alpha)，最小 16。真实路由�
 
 残留 P0 为 F1、F2、F3，以及 F4 完整片上账本集成。此轮修复尚未满足用户要求的全部认可意见闭环，M1b 签收状态继续为 FAIL。
 
+## 第二轮回归修复
+
+- F14 成立。上一轮把包含绝对路径的 SQLite 本地索引纳入顶层哈希，破坏跨目录确定性。现仅将诊断 JSON、HTML、Markdown 纳入确定性交付清单，SQLite 继续由运行时维护。新增两次完整 CLI 诊断运行，比较顶层 manifest 原始字节并逐项验证内容哈希。
+- F15 成立。拒绝布尔 alpha，入口将已加载的 hw 显式传给 Prefill、Decode、三档冒烟及线性诊断。新增 mock 校验硬件对象透传。
+- F16 成立。physical_abs_lb_cycles 使用整段一次权重读取及必要外部 I/O 的映射无关口径，新增 mandatory_ddr_lb_cycles。chunk_policy_lb_cycles 使用逐块权重重读和历史 KV 读取，ddr_lb_cycles 保留所选 chunk 工况的 DDR 计数。新增不同 chunk 下物理绝对下界相等、分块策略下界更大的回归。
+- F13 残余成立。测试辅助发现函数停止枚举父目录全部检出，只检查显式环境变量和已约定的 hw_cfg_gerrit_work/hw_cfg 目录。新增带 .git 的无关旧检出回归。
+- 系统性复核继续确认 F1/F2/F3 未关闭，edges 与 MoESpec 及完整片上账本仍待实现。M1b 放行保持 FAIL。
+
 ## 重放
 
 ```bash
