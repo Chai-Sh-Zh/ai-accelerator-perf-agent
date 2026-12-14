@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic AI accelerator performance modeling CLI (Phase 1A)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    minicpm = sub.add_parser("minicpm5", help="Export M1b analytical inventory and lower bounds (PARTIAL)")
+    minicpm.add_argument("--out-dir", type=Path, required=True)
 
     run_p = sub.add_parser("run", help="Run deterministic performance analysis and export IR + reports")
     run_p.add_argument(
@@ -86,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "minicpm5":
+        from perf_agent.orchestrator.minicpm5 import deliver_minicpm5
+
+        result = deliver_minicpm5(args.out_dir)
+        print(json.dumps({"verdict": result["result_verdict"], "out_dir": str(args.out_dir)}))
+        return 0
 
     if args.command == "verify-hw-cfg":
         hw_ir = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)
