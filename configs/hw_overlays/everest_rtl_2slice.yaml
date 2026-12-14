@@ -1,0 +1,10 @@
+profile_id: everest_rtl_2slice
+hardware_id: "0x00000002"
+display_name: "Everest-RTL-2Slice-RefOnly"
+deployment_status: CANDIDATE
+evidence_type: SPEC
+clock_ghz: 1.0
+num_cores: 1
+num_slices_per_core: 2
+reference_only: true
+note: "Read-only historical reference profile for Tier 0 arch_model diff audit only; never used for NPU-A1-Typical-4Slice production scoring."

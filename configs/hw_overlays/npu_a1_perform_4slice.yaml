@@ -1,0 +1,133 @@
+profile_id: npu_a1_perform_4slice
+hardware_id: "0x00010001"
+display_name: "NPU-A1-Typical-4Slice"
+deployment_status: CONFIRMED
+evidence_type: SPEC
+clock_ghz: 1.0
+num_cores: 1
+num_slices_per_core: 4
+
+# Single-engine path limits (Overlay over hw_cfg macro ports)
+engine_path_caps:
+  tae_l0_read_bw_bytes:
+    value: 192
+    evidence_type: ASSUMED
+    note: "Overlay per-slice TAE L0 read path cap (macro port is 320 B/c)"
+  mdma_l0_write_bw_bytes:
+    value: 128
+    evidence_type: SPEC
+    note: "Per-slice MDMA write path cap to L0 (macro port is 256 B/c)"
+
+# Default Tier B runtime efficiency assumptions (never overwrite configured_spec)
+tier_b_assumptions:
+  eta_l1:
+    default: 0.85
+    low: 0.75
+    high: 0.95
+    evidence_type: ASSUMED
+    note: "Shared L1 1024 B/c effective efficiency pending Tier 1 RTL calibration"
+  ddr_n_outstanding:
+    default: 16
+    low: 8
+    high: 32
+    evidence_type: ASSUMED
+    note: "DDR concurrent outstanding burst count for Little's Law latency hiding"
+  ddr_default_req_bytes:
+    default: 8192
+    low: 4096
+    high: 16384
+    evidence_type: ASSUMED
+    note: "Default contiguous DDR burst request size in bytes"
+  tae_op_startup_cycles:
+    default: 64
+    low: 32
+    high: 128
+    evidence_type: ASSUMED
+    note: "Per-op TAE startup overhead cycles (counted once per operator)"
+  tae_op_teardown_cycles:
+    default: 32
+    low: 16
+    high: 64
+    evidence_type: ASSUMED
+    note: "Per-op TAE teardown overhead cycles (counted once per operator)"
+  tae_k_split_drain_cycles:
+    default: 49
+    low: 49
+    high: 49
+    evidence_type: SPEC
+    note: "K-split partial sum drain overhead per split boundary"
+
+# Engines with empty C++ structs in hw_cfg (DveSpec{}, VaeSpec{}) supplemented from hardware/*.md
+engine_overlays:
+  tae:
+    count_per_core: 4
+    small_dim_threshold: 32
+    k_align_8bit: 64
+    m_align_slice: 16
+    k_split_drain_cycles: 49
+    evidence_type: SPEC
+  dve:
+    count_per_core: 1
+    peak_macs_per_cycle: 512
+    pe_layout_assumed: "8x72"
+    memory_space: "L1_ONLY"
+    hw_cfg_placeholder: true
+    evidence_type: TBD
+    interval_low_macs: 512
+    interval_high_macs: 576
+    note: "DveSpec{} is empty in hw_cfg; dve.md specifies 8 cols x K64 = 512 MAC/c; physical PE 8x72 ASSUMED"
+  vae:
+    count_per_core: 4
+    lanes_per_slice: 64
+    m1_cache_bytes: 8192
+    ddr_direct_access: true
+    fa_operator_mode_bypass_esu: 5
+    hw_cfg_placeholder: true
+    evidence_type: TBD
+    interval_low_elem_per_cycle: 32
+    interval_high_elem_per_cycle: 64
+    note: "VaeSpec{} is empty in hw_cfg; vae.md specifies 64 lanes/slice and 8 KiB M1 cache"
+  ldma:
+    count_per_core: 2
+    ddr_direct_access: true
+    evidence_type: SPEC
+  mdma:
+    count_per_core: 4
+    broadcast_engines: ["MDMA0"]
+    broadcast_forbids_bwp: true
+    scale_ppu_never_broadcast: true
+    internal_data_buf_bytes_conflict: [1024, 2048]
+    evidence_type: CONFLICTED
+  trans:
+    count_per_core: 1
+    memory_space: "L1_ONLY"
+    evidence_type: TBD
+    interval_low_bw_bytes: 32
+    interval_high_bw_bytes: 128
+    note: "TRANS mode throughput pending confirmation"
+  rvv:
+    count_per_core: 1
+    evidence_type: TBD
+    interval_low_cycles_per_op: 256
+    interval_high_cycles_per_op: 4096
+    note: "RVV fallback scheduling ABI pending confirmation"
+  hsu:
+    count_per_core: 1
+    ddr_direct_access: true
+    dispatch_groups:
+      G0: ["LDMA0", "LDMA1", "TRANS"]
+      G1: ["MDMA0", "MDMA1", "MDMA2", "MDMA3"]
+      G2: ["TAE0", "TAE1", "TAE2", "TAE3", "DVE"]
+      G3: ["VAE0", "VAE1", "VAE2", "VAE3"]
+    broadcast_masks:
+      A: "0x0007"
+      B: "0x0078"
+      C: "0x0780"
+      D: "0xF000"
+    non_broadcast_dve_mask: "0x0800"
+    evidence_type: SPEC
+  esu:
+    count_per_core: 1
+    num_counters: 16
+    counter_bits: 16
+    evidence_type: SPEC

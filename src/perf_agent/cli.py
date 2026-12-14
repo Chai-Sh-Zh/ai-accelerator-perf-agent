@@ -1,0 +1,196 @@
+"""Deterministic CLI entry point for Phase 1A performance modeling."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from perf_agent.adapters.hw_cfg_adapter import (
+    load_hardware_performance_ir,
+    run_hw_cfg_baseline_check,
+    verify_snapshot_matches_live_repo,
+)
+from perf_agent.ir.base import (
+    OptimalityLevel,
+    QuantFormat,
+    ResidencyState,
+    RunMode,
+    SolverMode,
+)
+from perf_agent.ir.mapping import MappingIR, OperatorMapping
+from perf_agent.ir.workload import (
+    make_q_gate_proj_workload,
+    make_two_op_subgraph_workload,
+)
+from perf_agent.orchestrator.runner import run_perf_analysis
+
+
+def _parse_overrides(raw_items: list[str]) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(f"Invalid --override {item!r}; expected key=value")
+        k, v = item.split("=", 1)
+        key = k.strip()
+        val_s = v.strip()
+        if val_s.lower() in {"true", "false"}:
+            overrides[key] = val_s.lower() == "true"
+        else:
+            try:
+                overrides[key] = float(val_s) if "." in val_s else int(val_s)
+            except ValueError:
+                overrides[key] = val_s
+    return overrides
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="perf-agent",
+        description="Deterministic AI accelerator performance modeling CLI (Phase 1A)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run deterministic performance analysis and export IR + reports")
+    run_p.add_argument(
+        "--workload",
+        choices=("q_gate_proj", "two_op", "two_op_tbd_vae"),
+        default="q_gate_proj",
+        help="Built-in Phase 1A workload preset",
+    )
+    run_p.add_argument("--profile", default="npu_a1_perform_4slice", help="Hardware profile ID")
+    run_p.add_argument("--hw-cfg-dir", type=Path, default=None, help="Optional live hw_cfg repo path")
+    run_p.add_argument("--mode", choices=("official", "scenario"), default="official")
+    run_p.add_argument("--solver", choices=("physics-strict", "v6-compat"), default="physics-strict")
+    run_p.add_argument("--seq-len", type=int, default=256, help="Input token count S")
+    run_p.add_argument("--k-dim", type=int, default=2048, help="Input dimension K (for q_gate_proj)")
+    run_p.add_argument("--n-dim", type=int, default=8192, help="Output dimension N (for q_gate_proj)")
+    run_p.add_argument("--quant", choices=[q.value for q in QuantFormat], default=QuantFormat.W4A16_RAW.value)
+    run_p.add_argument("--l1-tile", type=int, default=1024, help="L1 output tile N1")
+    run_p.add_argument("--l0-tile", type=int, default=128, help="L0 output tile N0")
+    run_p.add_argument("--auto-retile", action="store_true", help="Enable deterministic auto-retiling on SRAM overflow")
+    run_p.add_argument("--ideal-overhead-ref", action="store_true", help="Run ideal-overhead reference mode")
+    run_p.add_argument("--override", action="append", default=[], help="Scenario override key=value (repeatable)")
+    run_p.add_argument("--store-root", type=Path, default=None, help="SQLite/content store root directory")
+    run_p.add_argument("--out-dir", type=Path, default=None, help="Explicit output directory for delivery bundle")
+
+    ver_p = sub.add_parser("verify-hw-cfg", help="Verify hw_cfg header parsing, snapshot parity, and 51-test check.sh")
+    ver_p.add_argument("--hw-cfg-dir", type=Path, required=True, help="Path to read-only hw_cfg repository")
+    ver_p.add_argument("--run-check-sh", action="store_true", help="Execute read-only tools/check.sh (51 tests)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "verify-hw-cfg":
+        hw_ir = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)
+        parity = verify_snapshot_matches_live_repo(args.hw_cfg_dir)
+        payload: dict[str, object] = {
+            "profile_id": hw_ir.profile_id,
+            "display_name": hw_ir.display_name,
+            "commit_sha": hw_ir.hw_cfg_commit_sha,
+            "snapshot_byte_parity": parity,
+            "all_snapshot_files_match": all(parity.values()),
+        }
+        if args.run_check_sh:
+            chk = run_hw_cfg_baseline_check(args.hw_cfg_dir)
+            payload["check_sh"] = {
+                "passed": chk.passed,
+                "tests_run": chk.tests_run,
+                "skipped": chk.skipped,
+                "commit_sha": chk.commit_sha,
+            }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        if not payload["all_snapshot_files_match"]:
+            return 2
+        if args.run_check_sh and not payload["check_sh"]["passed"]:  # type: ignore[index]
+            return 3
+        return 0
+
+    # args.command == "run"
+    quant = QuantFormat(args.quant)
+    hw_ir = load_hardware_performance_ir(profile_id=args.profile, hw_cfg_dir=args.hw_cfg_dir)
+
+    if args.workload == "q_gate_proj":
+        wl = make_q_gate_proj_workload(
+            seq_len=args.seq_len, k_dim=args.k_dim, n_dim=args.n_dim, quant_format=quant
+        )
+    elif args.workload == "two_op":
+        wl = make_two_op_subgraph_workload(
+            seq_len=args.seq_len,
+            quant_format=quant,
+            residency_state=ResidencyState.RESIDENT_L1,
+            include_tbd_vae=False,
+        )
+    else:
+        wl = make_two_op_subgraph_workload(
+            seq_len=args.seq_len,
+            quant_format=quant,
+            residency_state=ResidencyState.RESIDENT_L1,
+            include_tbd_vae=True,
+        )
+
+    op_mappings = tuple(
+        OperatorMapping(op_id=op.op_id, l1_tile_n=args.l1_tile, l0_tile_n=args.l0_tile)
+        for op in wl.operators
+    )
+    mapping = MappingIR(
+        mapping_id=f"cli_{args.workload}_{args.solver}",
+        solver_mode=SolverMode(args.solver),
+        optimality_level=OptimalityLevel.SINGLE_POLICY,
+        enable_auto_retile=bool(args.auto_retile),
+        ideal_overhead_ref=bool(args.ideal_overhead_ref),
+        operator_mappings=op_mappings,
+    )
+    overrides = _parse_overrides(args.override)
+    # Normalize replay_command by omitting transient output/store paths so RunManifest stays byte-identical across replays
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    norm_tokens: list[str] = []
+    skip_next = False
+    for tok in raw_argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"--out-dir", "--store-root"}:
+            skip_next = True
+            continue
+        if tok.startswith("--out-dir=") or tok.startswith("--store-root="):
+            continue
+        norm_tokens.append(tok)
+    replay_cmd = "perf-agent " + " ".join(norm_tokens)
+
+    out = run_perf_analysis(
+        workload=wl,
+        hw=hw_ir,
+        mapping=mapping,
+        run_mode=RunMode(args.mode),
+        assumption_overrides=overrides,
+        store_root=args.store_root,
+        output_dir=args.out_dir,
+        replay_command=replay_cmd,
+    )
+    summary_obj = {
+        "run_id": out.result.run_id,
+        "verdict": out.result.result_verdict.value,
+        "run_mode": out.result.run_mode.value,
+        "solver_mode": out.result.solver_mode.value,
+        "scenario_watermark": out.result.scenario_watermark,
+        "total_cycles": round(out.result.total_cycles, 4),
+        "total_time_ms": round(out.result.total_time_ms, 6),
+        "eta_eff_pct": (
+            round(out.result.aggregate_mac_util.eta_eff_engine * 100.0, 4)
+            if out.result.aggregate_mac_util.eta_eff_engine is not None
+            else "N/A"
+        ),
+        "run_dir": str(out.bundle.run_dir) if out.bundle else None,
+        "deterministic_signature": out.bundle.manifest.deterministic_signature if out.bundle else None,
+    }
+    print(json.dumps(summary_obj, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

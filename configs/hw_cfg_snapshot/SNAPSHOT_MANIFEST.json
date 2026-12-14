@@ -1,0 +1,25 @@
+{
+  "commit_sha": "783b5578f7718ab1a3d2bd39b99fb2851df2a0b5",
+  "doc_version": "v0.0.7",
+  "files": {
+    "address_map.csv": {
+      "sha256": "7e103a120c79cbc19f728ddf7881d73cd695022d1ec7e1c6f022923897106202",
+      "size_bytes": 2453
+    },
+    "hardware_spec.h": {
+      "sha256": "104e85cce0367c25d3009f61415562f8b0b47ad8f9052cd48cee6338f75b5374",
+      "size_bytes": 10923
+    },
+    "hardware_spec_0x0001_0001.h": {
+      "sha256": "e1dd27ba7c315cca2625fc2f60021adb85a1ddaa9cd1be153287a9da2ef4ab27",
+      "size_bytes": 7496
+    },
+    "hw_cfg.h": {
+      "sha256": "620e00982c68ae17f8ae932f4bffc1e1fdd485a25d0eb45da24f0fe70e034246",
+      "size_bytes": 592
+    }
+  },
+  "gerrit_change": 661,
+  "jira_key": "HK6K51SW-356",
+  "source_repo": "ai_soc/hw_cfg"
+}
