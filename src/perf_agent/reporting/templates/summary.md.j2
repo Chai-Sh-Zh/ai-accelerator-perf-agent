@@ -1,0 +1,99 @@
+# AI Accelerator Performance Analysis Report — `{{ wl_id }}`
+
+- **Run ID**: `{{ run_id }}`
+- **Result Verdict**: `{{ verdict }}`
+- **Run Mode**: `{{ run_mode }}`{{ " **`[SCENARIO_ASSUMED]`**" if scenario_watermark else "" }}
+- **Solver Mode**: `{{ solver_mode }}`
+- **Hardware Profile**: `{{ hw_profile }}` (`{{ hw_name }}`, `deployment_status={{ hw_deploy }}`, Commit `{{ hw_sha }}`)
+- **Optimality Level**: `{{ optimality_level }}`
+- **Coverage Tag**: `{{ coverage_tag }}`
+- **Primary Bottleneck**: `{{ primary_bottleneck }}`
+
+## 1. Core Performance KPIs
+
+| Metric | Value |
+|---|---|
+| Total Cycles | {{ total_cycles_ki }} |
+| Total Time (@ {{ clock_ghz_fmt }} GHz) | {{ total_time_ms_fmt }} ms |
+| `T_phys_abs_lb` (Mapping-Independent) | {{ t_phys_abs_lb_ki }} |
+| `T_lb(pi)` (Graham Conditioned) | {{ t_lb_pi_ki }} |
+| `T_lb_best_found` | {{ t_lb_best_found_ki }} |
+| Aggregate Effective MAC Util (`eta_eff`) | {{ agg_eta_eff }} |
+| Aggregate Executed MAC Util (`eta_exec`) | {{ agg_eta_exec }} |
+| Shape Efficiency (`eta_shape`) | {{ agg_eta_shape }} |
+{% if interval %}
+
+## 2. Unresolved TBD Interval Bounds (`PARTIAL`)
+
+- Total Cycles Interval: `[{{ interval.low_fmt }}, {{ interval.high_fmt }}]` cycles (parameter: `{{ interval.parameter }}`)
+{% for u in unresolved_items %}
+- `{{ u.item_id }}` ({{ u.subsystem }}, `{{ u.status }}`): {{ u.description }}
+{% endfor %}
+{% endif %}
+{% if legality_diagnostics %}
+
+## Legality Diagnostics (`INVALID`)
+
+{% for d in legality_diagnostics %}
+- **`{{ d.code }}`** [{{ d.subsystem }} / `{{ d.op_id }}`]: {{ d.message }} (observed=`{{ d.observed }}`, limit=`{{ d.limit }}`)
+{% endfor %}
+{% endif %}
+{% if missing_inputs_checklist %}
+
+## Missing Inputs Checklist (Tier C)
+
+{% for m in missing_inputs_checklist %}
+- {{ m }}
+{% endfor %}
+{% endif %}
+
+## 3. Per-Operator Breakdown
+
+| Operator | Engine | Mode | Total Cycles | `eta_eff` | `eta_exec` | DDR Total (MiB) | Avg DDR BW (B/c) | `S_hide(DDR)` | Bottleneck |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+{% for op in operator_rows %}
+| `{{ op.op_id }}` | `{{ op.engine }}` | `{{ op.solver_mode }}` | {{ op.t_total_ki }} | {{ op.eta_eff }} | {{ op.eta_exec }} | {{ op.ddr_mib }} | {{ op.ddr_bw }} | {{ op.s_hide_ddr }} | `{{ op.bottleneck }}` |
+{% endfor %}
+
+## 4. 7-Step Conservative Ordered Waterfall (`additive=true`)
+
+| Step | Stage | Cumulative Cycles | Delta Cycles | Delta Util Loss |
+|---:|---|---:|---:|---:|
+{% for wf in waterfall_rows %}
+| {{ wf.step_index }} | {{ wf.name }} | {{ wf.cum_fmt }} | {{ wf.delta_fmt }} | {{ wf.loss_fmt }} pp |
+{% endfor %}
+
+## 5. Independent Counterfactual Marginal Sensitivity (`additive=false`, Non-Additive)
+
+| Loss Source | Marginal Delta Cycles | Marginal Util Gain |
+|---|---:|---:|
+{% for cf in counterfactual_rows %}
+| {{ cf.loss_source }} | {{ cf.delta_fmt }} | +{{ cf.gain_fmt }} pp |
+{% endfor %}
+
+## 6. Gate Verification & Conservation Status
+
+{% for g in gate_rows %}
+- `{{ g.gate_id }}`: **{{ g.status }}**
+{% for v in g.violations %}
+  - Violation: {{ v }}
+{% endfor %}
+{% endfor %}
+{% for c in conservation_rows %}
+- `{{ c.check_id }}` ({{ c.name }}): **{{ c.status }}** — {{ c.detail }}
+{% endfor %}
+
+## 7. Recommended Profiling Counters
+
+{% for p in profiling_rows %}
+{{ p.priority }}. **`{{ p.counter_name }}`** (`{{ p.target_subsystem }}`): {{ p.rationale }}
+{% endfor %}
+
+## 8. Verified Diagnosis & Software Recommendations
+
+{% for cl in claim_rows %}
+- [{{ cl.claim_id }}] {{ cl.text }} (`evidence: {{ cl.evidence_joined }}`)
+{% endfor %}
+{% for rec in rec_rows %}
+- [{{ rec.rec_id }} | `{{ rec.action_type }}`] {{ rec.text }} (`evidence: {{ rec.evidence_joined }}`)
+{% endfor %}

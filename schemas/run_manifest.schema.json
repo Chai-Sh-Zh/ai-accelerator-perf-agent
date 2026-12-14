@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-accelerator-perf-agent.local/schemas/run_manifest.schema.json",
+  "title": "RunManifest",
+  "description": "Deterministic RunManifest schema for content-addressed delivery bundles (Section 3.4 & 4.4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "schema_version",
+    "run_mode",
+    "solver_mode",
+    "result_verdict",
+    "scenario_watermark",
+    "hw_profile_id",
+    "hw_cfg_commit_sha",
+    "hw_cfg_files_sha256",
+    "calibration_version",
+    "workload_source_id",
+    "workload_config_hash",
+    "missing_params_log",
+    "coverage_tag_distribution",
+    "artifact_sha256",
+    "deterministic_signature",
+    "replay_command"
+  ],
+  "properties": {
+    "run_id": { "type": "string", "minLength": 1 },
+    "schema_version": { "type": "string", "minLength": 1 },
+    "run_mode": { "type": "string", "enum": ["official", "scenario"] },
+    "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
+    "result_verdict": {
+      "type": "string",
+      "enum": ["COMPLETE", "PARTIAL", "INVALID", "FAILED", "CANCELLED"]
+    },
+    "scenario_watermark": { "type": "boolean" },
+    "hw_profile_id": { "type": "string" },
+    "hw_cfg_commit_sha": { "type": "string" },
+    "hw_cfg_files_sha256": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "calibration_version": { "type": ["string", "null"] },
+    "workload_source_id": { "type": "string" },
+    "workload_config_hash": { "type": "string" },
+    "missing_params_log": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "coverage_tag_distribution": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "artifact_sha256": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 64 }
+    },
+    "deterministic_signature": { "type": "string", "minLength": 64 },
+    "replay_command": { "type": "string" }
+  }
+}

@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-accelerator-perf-agent.local/schemas/workload_ir.schema.json",
+  "title": "WorkloadIR",
+  "description": "Canonical Workload IR schema (Section 4.1) for AI Accelerator Performance Agent (or Tier C missing placeholder).",
+  "oneOf": [
+    { "$ref": "#/$defs/WorkloadIRDocument" },
+    { "$ref": "#/$defs/TierCMissingPlaceholder" }
+  ],
+  "$defs": {
+    "TierCMissingPlaceholder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing"],
+      "properties": {
+        "missing": { "const": true }
+      }
+    },
+    "WorkloadIRDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workload_id",
+        "source_id",
+        "config_hash",
+        "execution_phase",
+        "batch_size",
+        "seq_len",
+        "kv_len",
+        "chunk_size",
+        "expected_total_params",
+        "operators",
+        "edges",
+        "moe_spec",
+        "ragged_batching_mode",
+        "t_out_tokens",
+        "extra_ddr_footprint_bytes",
+        "notes"
+      ],
+      "properties": {
+        "workload_id": { "type": "string", "minLength": 1 },
+        "source_id": { "type": "string", "minLength": 1 },
+        "config_hash": { "type": "string", "minLength": 1 },
+        "execution_phase": {
+          "type": "string",
+          "enum": ["prefill", "chunked_prefill", "decode", "vision_encode"]
+        },
+        "batch_size": { "type": "integer", "minimum": 1 },
+        "seq_len": { "type": "integer", "minimum": 1 },
+        "kv_len": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": ["integer", "null"], "minimum": 1 },
+        "expected_total_params": { "type": "integer", "minimum": 0 },
+        "operators": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OperatorNode" }
+        },
+        "edges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TensorEdge" }
+        },
+        "moe_spec": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/MoESpec" }
+          ]
+        },
+        "ragged_batching_mode": { "type": "string", "minLength": 1 },
+        "t_out_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "extra_ddr_footprint_bytes": { "type": "integer", "minimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
+    "EngineType": {
+      "type": "string",
+      "enum": [
+        "TAE", "VAE", "DVE",
+        "LDMA0", "LDMA1",
+        "MDMA0", "MDMA1", "MDMA2", "MDMA3",
+        "TRANS", "HSU", "ESU", "RVV"
+      ]
+    },
+    "QuantFormat": {
+      "type": "string",
+      "enum": [
+        "W4A4", "W4A8", "W4A16_RAW",
+        "W4A16_G128_SCALE", "W4A16_G128_SCALE_ZP",
+        "W4A16_MX32", "W4A16_NV16",
+        "W8A8", "W8A16", "W16A16"
+      ]
+    },
+    "ResidencyState": {
+      "type": "string",
+      "enum": ["materialized_ddr", "resident_l1", "fused_online_fifo", "in_place_l1"]
+    },
+    "ColdFetchReason": {
+      "type": "string",
+      "enum": ["none", "prologue_cold_fetch", "indirect_deref_cold_fetch"]
+    },
+    "OperatorNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op_id", "op_type", "engine_hint", "quant_format", "is_mac_op",
+        "m_tokens", "k_dim", "n_dim", "vector_elements",
+        "act_bytes_per_elem", "out_bytes_per_elem", "param_count",
+        "cold_fetch_reason", "vae_operator_mode",
+        "base_addr_act", "base_addr_wgt", "base_addr_out",
+        "inner_dim_bytes_override", "uses_tbd_engine", "tbd_item_ids"
+      ],
+      "properties": {
+        "op_id": { "type": "string", "minLength": 1 },
+        "op_type": { "type": "string", "minLength": 1 },
+        "engine_hint": { "$ref": "#/$defs/EngineType" },
+        "quant_format": { "$ref": "#/$defs/QuantFormat" },
+        "is_mac_op": { "type": "boolean" },
+        "m_tokens": { "type": "integer", "minimum": 0 },
+        "k_dim": { "type": "integer", "minimum": 0 },
+        "n_dim": { "type": "integer", "minimum": 0 },
+        "vector_elements": { "type": "integer", "minimum": 0 },
+        "act_bytes_per_elem": { "type": "number", "minimum": 0 },
+        "out_bytes_per_elem": { "type": "number", "minimum": 0 },
+        "param_count": { "type": ["integer", "null"], "minimum": 0 },
+        "cold_fetch_reason": { "$ref": "#/$defs/ColdFetchReason" },
+        "vae_operator_mode": { "type": "integer", "minimum": 0 },
+        "base_addr_act": { "type": "integer", "minimum": 0 },
+        "base_addr_wgt": { "type": "integer", "minimum": 0 },
+        "base_addr_out": { "type": "integer", "minimum": 0 },
+        "inner_dim_bytes_override": { "type": ["integer", "null"], "minimum": 0 },
+        "uses_tbd_engine": { "type": "boolean" },
+        "tbd_item_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "TensorEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "edge_id", "src_op", "dst_op", "tensor_id",
+        "logical_bytes", "residency_state",
+        "requires_multi_pass_reduction", "reduction_row_bytes"
+      ],
+      "properties": {
+        "edge_id": { "type": "string", "minLength": 1 },
+        "src_op": { "type": "string", "minLength": 1 },
+        "dst_op": { "type": "string", "minLength": 1 },
+        "tensor_id": { "type": "string", "minLength": 1 },
+        "logical_bytes": { "type": "number", "minimum": 0 },
+        "residency_state": { "$ref": "#/$defs/ResidencyState" },
+        "requires_multi_pass_reduction": { "type": "boolean" },
+        "reduction_row_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "MoESpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "num_experts", "top_k", "shared_experts", "batch_seq_lens",
+        "expert_tokens_logical", "expert_tokens_exec",
+        "dropped_tokens", "rerouted_tokens",
+        "shared_tokens_logical", "shared_tokens_exec",
+        "m_align_slice", "skew_alpha", "capacity_factor"
+      ],
+      "properties": {
+        "num_experts": { "type": "integer", "minimum": 1 },
+        "top_k": { "type": "integer", "minimum": 1 },
+        "shared_experts": { "type": "integer", "minimum": 0 },
+        "batch_seq_lens": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "expert_tokens_logical": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "expert_tokens_exec": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "dropped_tokens": { "type": "integer", "minimum": 0 },
+        "rerouted_tokens": { "type": "integer", "minimum": 0 },
+        "shared_tokens_logical": { "type": "integer", "minimum": 0 },
+        "shared_tokens_exec": { "type": "integer", "minimum": 0 },
+        "m_align_slice": { "type": "integer", "minimum": 1 },
+        "skew_alpha": { "type": "number", "minimum": 0 },
+        "capacity_factor": { "type": ["number", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

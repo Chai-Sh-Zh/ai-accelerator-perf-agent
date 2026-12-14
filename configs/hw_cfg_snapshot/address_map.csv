@@ -1,0 +1,58 @@
+scope,name,start,size_bytes,description,comment
+region,Reserved,0x00000000,1048576,,
+region,S0_L0,0x00100000,524288,Slice0 L0 Buffer,m20
+region,S0_L0_SCALE,0x00180000,32768,,
+region,Reserved,0x00188000,491520,,
+region,S1_L0,0x00200000,524288,Slice1 L0 Buffer,m21
+region,S1_L0_SCALE,0x00280000,32768,,
+region,Reserved,0x00288000,491520,,
+region,S2_L0,0x00300000,524288,Slice2 L0 Buffer,m22
+region,S2_L0_SCALE,0x00380000,32768,,
+region,Reserved,0x00388000,491520,,
+region,S3_L0,0x00400000,524288,Slice3 L0 Buffer,m23
+region,S3_L0_SCALE,0x00480000,32768,,
+region,Reserved,0x00488000,491520,,
+region,Reserved,0x00500000,1048576,,
+region,hsu_reg,0x00600000,4096,,m0
+region,esu_reg,0x00601000,4096,,m1
+region,ldma0_reg,0x00602000,4096,,m2
+region,ldma1_reg,0x00603000,4096,,m3
+region,trans_reg,0x00604000,4096,,m4
+region,mdma0_reg,0x00605000,4096,,m5
+region,mdma1_reg,0x00606000,4096,,m6
+region,mdma2_reg,0x00607000,4096,,m7
+region,mdma3_reg,0x00608000,4096,,m8
+region,Reserved,0x00609000,4096,,
+region,Reserved,0x0060A000,4096,,
+region,Reserved,0x0060B000,20480,,
+region,tae0_reg,0x00610000,4096,,m9
+region,tae1_reg,0x00611000,4096,,m10
+region,tae2_reg,0x00612000,4096,,m11
+region,tae3_reg,0x00613000,4096,,m12
+region,vae0_reg,0x00614000,4096,,m13
+region,vae1_reg,0x00615000,4096,,m14
+region,vae2_reg,0x00616000,4096,,m15
+region,vae3_reg,0x00617000,4096,,m16
+region,dve_reg,0x00618000,4096,,m17
+region,l1sys_reg,0x00619000,4096,,m19
+region,Reserved,0x0061A000,4096,,
+region,Reserved,0x0061B000,4096,,
+region,Reserved,0x0061C000,4096,,
+region,plic_reg,0x0061D000,4096,,
+region,mtimer_reg,0x0061E000,4096,,
+region,sys_reg,0x0061F000,4096,,m18
+region,Reserved,0x00620000,917504,,
+region,Reserved,0x00700000,1048576,,
+region,CORE_L1,0x00800000,4194304,L1 Buffer,
+region,Reserved,0x00C00000,1048576,,
+region,Reserved,0x00D00000,1048576,,
+region,Reserved,0x00E00000,1048576,,
+region,Reserved,0x00F00000,1048576,,
+window,NPU_C0_CORE0,0x90000000,16777216,NPU Cluster0 Core0,"Cluster0,core x 4,total 32T*4=128T"
+window,NPU_C0_CORE1,0x91000000,16777216,NPU Cluster0 Core1,
+window,NPU_C0_CORE2,0x92000000,16777216,NPU Cluster0 Core2,
+window,NPU_C0_CORE3,0x93000000,16777216,NPU Cluster0 Core3,
+window,NPU_C1_CORE0,0x94000000,16777216,NPU Cluster1 Core0,"Cluster1,core x 4,total 32T*4=128T"
+window,NPU_C1_CORE1,0x95000000,16777216,NPU Cluster1 Core1,
+window,NPU_C1_CORE2,0x96000000,16777216,NPU Cluster1 Core2,
+window,NPU_C1_CORE3,0x97000000,16777216,NPU Cluster1 Core3,

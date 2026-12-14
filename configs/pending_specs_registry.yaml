@@ -1,0 +1,57 @@
+registry_version: "1.0.0"
+hw_cfg_commit_sha: "783b5578f7718ab1a3d2bd39b99fb2851df2a0b5"
+pending_items:
+  - item_id: "TBD-DVE-SPEC"
+    subsystem: "DVE"
+    status: "TBD"
+    description: "DveSpec{} is an empty placeholder in hardware_spec_0x0001_0001.h; PE array 8x72 vs 8x64 (512 MAC/c) pending hardware confirmation."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "dve_peak_macs_per_cycle"
+    interval_low: 512.0
+    interval_high: 576.0
+    scenario_override_key: "dve_peak_macs_per_cycle"
+  - item_id: "TBD-VAE-SPEC"
+    subsystem: "VAE"
+    status: "TBD"
+    description: "VaeSpec{} is an empty placeholder in hardware_spec_0x0001_0001.h; effective vector throughput per slice pending RTL confirmation."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "vae_elem_per_cycle_per_slice"
+    interval_low: 32.0
+    interval_high: 64.0
+    scenario_override_key: "vae_elem_per_cycle_per_slice"
+  - item_id: "TBD-TRANS-BW"
+    subsystem: "TRANS"
+    status: "TBD"
+    description: "TRANS mode-dependent L1<->L1 throughput pending confirmation."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "trans_l1_bw_bytes"
+    interval_low: 32.0
+    interval_high: 128.0
+    scenario_override_key: "trans_l1_bw_bytes"
+  - item_id: "TBD-RVV-ABI"
+    subsystem: "RVV"
+    status: "TBD"
+    description: "RVV fallback scheduling ABI and invocation latency pending confirmation."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "rvv_fallback_cycles"
+    interval_low: 256.0
+    interval_high: 4096.0
+    scenario_override_key: "rvv_fallback_cycles"
+  - item_id: "CONFLICT-MDMA-DATA-BUF"
+    subsystem: "MDMA"
+    status: "CONFLICTED"
+    description: "mdma.md cites conflicting internal data buffer size (1 KB vs 2 KB)."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "mdma_data_buf_bytes"
+    interval_low: 1024.0
+    interval_high: 2048.0
+    scenario_override_key: "mdma_data_buf_bytes"
+  - item_id: "TBD-W4A16-G128-BLOCK-QUANT"
+    subsystem: "TAE_QUANT"
+    status: "TBD"
+    description: "Whether W4A16 g=128 scale dequant path triggers hardware native block-quant restrictions (tiny/BWP/broadcast disable). When mdma_broadcast=True, official mode bounds [broadcast, unicast]; when only tiny/BWP is set with mdma_broadcast=False, the analytical solver emits a point-bound conditional interval while still enforcing PARTIAL/Legality governance."
+    official_behavior: "PARTIAL_INTERVAL"
+    interval_param: "w4a16_g128_block_quant_restriction"
+    interval_low: 0.0
+    interval_high: 1.0
+    scenario_override_key: "w4a16_g128_block_quant_restriction"
