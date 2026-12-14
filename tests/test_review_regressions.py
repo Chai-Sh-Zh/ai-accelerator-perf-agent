@@ -1409,6 +1409,105 @@ class TestReviewRegressions(unittest.TestCase):
             )
             self.assertTrue(res.passed, f"P2-1 positive {cid!r} falsely rejected: {res.violations}")
 
+    # ------------------------------------------------------------------
+    # M1a Tech Stack Closure: Jinja2 primary renderer & stdlib fallback parity
+    # ------------------------------------------------------------------
+    def test_m1a_jinja2_and_stdlib_fallback_parity_xss_and_determinism(self) -> None:
+        from perf_agent.reporting.renderer import (
+            active_template_engine,
+            is_jinja2_available,
+            render_analysis_html,
+            render_summary_markdown,
+        )
+
+        # Under blocked jinja2, engine cleanly degrades without raising
+        with mock.patch.dict(sys.modules, {"jinja2": None}):
+            self.assertFalse(is_jinja2_available())
+            self.assertEqual(active_template_engine(), "stdlib_fallback")
+
+        # When jinja2 is installed in the test environment, primary path MUST be active
+        jinja_installed = is_jinja2_available()
+        if jinja_installed:
+            self.assertEqual(active_template_engine(), "jinja2")
+
+        # Build 4 representative cases: COMPLETE, PARTIAL (TBD interval), SCENARIO+XSS, Tier-C PARTIAL
+        wl_complete = make_q_gate_proj_workload(seq_len=64, quant_format=QuantFormat.W4A16_RAW)
+        m_complete = MappingIR(
+            mapping_id="m_j2_complete",
+            solver_mode=SolverMode.PHYSICS_STRICT,
+            operator_mappings=(OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),),
+        )
+        r_complete = run_perf_analysis(workload=wl_complete, hw=self.hw, mapping=m_complete, run_mode=RunMode.OFFICIAL)
+
+        wl_partial = make_q_gate_proj_workload(seq_len=128, quant_format=QuantFormat.W4A16_G128_SCALE)
+        m_partial = MappingIR(
+            mapping_id="m_j2_partial",
+            operator_mappings=(
+                OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128, mdma_broadcast=True),
+            ),
+        )
+        r_partial = run_perf_analysis(workload=wl_partial, hw=self.hw, mapping=m_partial, run_mode=RunMode.OFFICIAL)
+
+        xss_token = "</script><img src=x onerror=alert(1)>&\"'"
+        wl_xss = replace(wl_complete, workload_id=f"wl_xss_{xss_token}")
+        r_xss = run_perf_analysis(
+            workload=wl_xss,
+            hw=self.hw,
+            mapping=m_complete,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": False},
+        )
+
+        r_tier_c = run_perf_analysis(workload=None, hw=self.hw, mapping=m_complete, run_mode=RunMode.OFFICIAL)
+
+        for label, wl_case, out in (
+            ("complete", wl_complete, r_complete),
+            ("partial_tbd", wl_partial, r_partial),
+            ("scenario_xss", wl_xss, r_xss),
+            ("tier_c_partial", None, r_tier_c),
+        ):
+            # Primary engine render (twice for SHA-256 determinism)
+            md_primary_1 = render_summary_markdown(result=out.result, hw=self.hw, workload=wl_case)
+            md_primary_2 = render_summary_markdown(result=out.result, hw=self.hw, workload=wl_case)
+            html_primary_1 = render_analysis_html(result=out.result, hw=self.hw, workload=wl_case)
+            html_primary_2 = render_analysis_html(result=out.result, hw=self.hw, workload=wl_case)
+            self.assertEqual(sha256_bytes(md_primary_1.encode("utf-8")), sha256_bytes(md_primary_2.encode("utf-8")))
+            self.assertEqual(sha256_bytes(html_primary_1.encode("utf-8")), sha256_bytes(html_primary_2.encode("utf-8")))
+
+            # Forced stdlib fallback render (twice for SHA-256 determinism)
+            with mock.patch.dict(sys.modules, {"jinja2": None}):
+                self.assertEqual(active_template_engine(), "stdlib_fallback")
+                md_fb_1 = render_summary_markdown(result=out.result, hw=self.hw, workload=wl_case)
+                md_fb_2 = render_summary_markdown(result=out.result, hw=self.hw, workload=wl_case)
+                html_fb_1 = render_analysis_html(result=out.result, hw=self.hw, workload=wl_case)
+                html_fb_2 = render_analysis_html(result=out.result, hw=self.hw, workload=wl_case)
+                self.assertEqual(sha256_bytes(md_fb_1.encode("utf-8")), sha256_bytes(md_fb_2.encode("utf-8")))
+                self.assertEqual(sha256_bytes(html_fb_1.encode("utf-8")), sha256_bytes(html_fb_2.encode("utf-8")))
+
+            # Byte-exact parity across Jinja2 and stdlib fallback -> SHA-256 stable across environments
+            self.assertEqual(md_primary_1, md_fb_1, f"Markdown mismatch between Jinja2 and fallback on {label}")
+            self.assertEqual(html_primary_1, html_fb_1, f"HTML mismatch between Jinja2 and fallback on {label}")
+
+            # Validate embedded JSON, offline self-containment, and XSS escaping in both outputs
+            for mode_name, html_doc in (("primary", html_primary_1), ("fallback", html_fb_1)):
+                self.assertNotIn("http://", html_doc, f"External HTTP link in {label}/{mode_name}")
+                self.assertNotIn("https://", html_doc, f"External HTTPS link in {label}/{mode_name}")
+                m = re.search(
+                    r'<script id="irData" type="application/json">(.*?)</script>',
+                    html_doc,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(m, f"Missing irData script in {label}/{mode_name}")
+                raw_json = m.group(1)  # type: ignore[union-attr]
+                self.assertNotIn("</script>", raw_json)
+                parsed = json.loads(raw_json)
+                self.assertEqual(parsed["run_id"], out.result.run_id)
+                self.assertEqual(parsed["result_verdict"], out.result.result_verdict.value)
+                if label == "scenario_xss":
+                    self.assertNotIn("<img src=x onerror=alert(1)>", html_doc)
+                    self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html_doc)
+                    self.assertIn("SCENARIO_ASSUMED", html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

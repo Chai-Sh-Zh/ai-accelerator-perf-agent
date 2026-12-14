@@ -1,14 +1,41 @@
-"""Deterministic Markdown summary and 100% offline self-contained interactive HTML renderer (Section 7.2)."""
+"""Deterministic Markdown summary and 100% offline self-contained interactive HTML renderer (Section 7.2).
+
+Primary rendering path uses Jinja2 templates under ``perf_agent/reporting/templates/`` with strict
+``autoescape=True`` for HTML. When Jinja2 is unavailable in a stripped/air-gapped runtime, rendering
+deterministically falls back to an equivalent pure-stdlib implementation with matching structure,
+XSS escaping, and stable SHA-256 output.
+"""
 
 from __future__ import annotations
 
-import html
 import math
+from pathlib import Path
+from typing import Any
 
 from perf_agent.ir.base import canonical_json
 from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.result_evidence import ResultEvidenceIR
 from perf_agent.ir.workload import WorkloadIR
+
+_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+
+def _load_jinja2() -> Any | None:
+    try:
+        import jinja2  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return jinja2
+
+
+def is_jinja2_available() -> bool:
+    """Return True when Jinja2 is importable in the current Python runtime."""
+    return _load_jinja2() is not None
+
+
+def active_template_engine() -> str:
+    """Report which rendering engine is active ('jinja2' or 'stdlib_fallback')."""
+    return "jinja2" if is_jinja2_available() else "stdlib_fallback"
 
 
 def _fmt_num(v: float | None, decimals: int = 2) -> str:
@@ -41,150 +68,13 @@ def _safe_json_for_script_tag(obj: object) -> str:
     )
 
 
-def render_summary_markdown(
+def _build_report_context(
     *,
     result: ResultEvidenceIR,
     hw: HardwarePerformanceIR | None,
     workload: WorkloadIR | None,
-) -> str:
-    """Deterministically render summary.md straight from ResultEvidenceIR (zero LLM math)."""
-    wl_id = workload.workload_id if workload is not None else "missing_workload"
-    hw_profile = hw.profile_id if hw is not None else "missing_hardware"
-    hw_name = hw.display_name if hw is not None else "N/A"
-    hw_deploy = hw.deployment_status.value if hw is not None else "N/A"
-    hw_sha = hw.hw_cfg_commit_sha[:12] if hw is not None else "N/A"
-    clock_ghz = hw.configured_spec.clock_ghz if hw is not None else 1.0
-
-    lines: list[str] = [
-        f"# AI Accelerator Performance Analysis Report — `{wl_id}`",
-        "",
-        f"- **Run ID**: `{result.run_id}`",
-        f"- **Result Verdict**: `{result.result_verdict.value}`",
-        f"- **Run Mode**: `{result.run_mode.value}`"
-        + (" **`[SCENARIO_ASSUMED]`**" if result.scenario_watermark else ""),
-        f"- **Solver Mode**: `{result.solver_mode.value}`",
-        f"- **Hardware Profile**: `{hw_profile}` (`{hw_name}`, `deployment_status={hw_deploy}`, Commit `{hw_sha}`)",
-        f"- **Optimality Level**: `{result.optimality_level.value}`",
-        f"- **Coverage Tag**: `{result.coverage_tag.value}`",
-        f"- **Primary Bottleneck**: `{result.primary_bottleneck.value}`",
-        "",
-        "## 1. Core Performance KPIs",
-        "",
-        "| Metric | Value |",
-        "|---|---|",
-        f"| Total Cycles | {_fmt_ki(result.total_cycles)} |",
-        f"| Total Time (@ {clock_ghz:.1f} GHz) | {_fmt_num(result.total_time_ms, 4)} ms |",
-        f"| `T_phys_abs_lb` (Mapping-Independent) | {_fmt_ki(result.lower_bounds.t_phys_abs_lb)} |",
-        f"| `T_lb(pi)` (Graham Conditioned) | {_fmt_ki(result.lower_bounds.t_lb_pi)} |",
-        f"| `T_lb_best_found` | {_fmt_ki(result.lower_bounds.t_lb_best_found)} |",
-        f"| Aggregate Effective MAC Util (`eta_eff`) | {_fmt_pct(result.aggregate_mac_util.eta_eff_engine)} |",
-        f"| Aggregate Executed MAC Util (`eta_exec`) | {_fmt_pct(result.aggregate_mac_util.eta_exec_engine)} |",
-        f"| Shape Efficiency (`eta_shape`) | {_fmt_pct(result.aggregate_mac_util.eta_shape)} |",
-        "",
-    ]
-
-    if result.total_cycles_interval is not None:
-        iv = result.total_cycles_interval
-        lines.extend(
-            [
-                "## 2. Unresolved TBD Interval Bounds (`PARTIAL`)",
-                "",
-                f"- Total Cycles Interval: `[{iv.low:,.2f}, {iv.high:,.2f}]` cycles (parameter: `{iv.parameter}`)",
-            ]
-        )
-        for item in result.unresolved_items:
-            lines.append(f"- `{item.item_id}` ({item.subsystem}, `{item.status}`): {item.description}")
-        lines.append("")
-
-    if result.legality_diagnostics:
-        lines.extend(["## Legality Diagnostics (`INVALID`)", ""])
-        for d in result.legality_diagnostics:
-            lines.append(f"- **`{d.code}`** [{d.subsystem} / `{d.op_id}`]: {d.message} (observed=`{d.observed}`, limit=`{d.limit}`)")
-        lines.append("")
-
-    if result.missing_inputs_checklist:
-        lines.extend(["## Missing Inputs Checklist (Tier C)", ""])
-        for item in result.missing_inputs_checklist:
-            lines.append(f"- {item}")
-        lines.append("")
-
-    lines.extend(
-        [
-            "## 3. Per-Operator Breakdown",
-            "",
-            "| Operator | Engine | Mode | Total Cycles | `eta_eff` | `eta_exec` | DDR Total (MiB) | Avg DDR BW (B/c) | `S_hide(DDR)` | Bottleneck |",
-            "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
-        ]
-    )
-    for op in result.operator_results:
-        lines.append(
-            f"| `{op.op_id}` | `{op.engine}` | `{op.solver_mode.value}` | {_fmt_ki(op.t_total)} | "
-            f"{_fmt_pct(op.dual_mac_util.eta_eff_engine)} | {_fmt_pct(op.dual_mac_util.eta_exec_engine)} | "
-            f"{op.ddr_total_bytes / (1024**2):.2f} | {op.ddr_avg_bw:.2f} | "
-            f"{_fmt_num(op.s_hiding_line_ddr, 0) if op.is_mac_op else 'N/A'} | `{op.primary_bottleneck.value}` |"
-        )
-    lines.append("")
-
-    lines.extend(
-        [
-            "## 4. 7-Step Conservative Ordered Waterfall (`additive=true`)",
-            "",
-            "| Step | Stage | Cumulative Cycles | Delta Cycles | Delta Util Loss |",
-            "|---:|---|---:|---:|---:|",
-        ]
-    )
-    for wf in result.waterfall_7step:
-        lines.append(
-            f"| {wf.step_index} | {wf.name} | {wf.cumulative_cycles:,.2f} | "
-            f"{wf.delta_cycles:,.2f} | {wf.delta_util_loss * 100.0:.2f} pp |"
-        )
-    lines.append("")
-
-    lines.extend(
-        [
-            "## 5. Independent Counterfactual Marginal Sensitivity (`additive=false`, Non-Additive)",
-            "",
-            "| Loss Source | Marginal Delta Cycles | Marginal Util Gain |",
-            "|---|---:|---:|",
-        ]
-    )
-    for cf in result.counterfactual_sensitivity:
-        lines.append(
-            f"| {cf.loss_source} | {cf.marginal_delta_cycles:,.2f} | +{cf.marginal_delta_util * 100.0:.2f} pp |"
-        )
-    lines.append("")
-
-    lines.extend(["## 6. Gate Verification & Conservation Status", ""])
-    for g in result.gate_results:
-        lines.append(f"- `{g.gate_id}`: **{'PASS' if g.passed else 'FAIL'}**")
-        for v in g.violations:
-            lines.append(f"  - Violation: {v}")
-    for c in result.conservation_report.checks:
-        lines.append(f"- `{c.check_id}` ({c.name}): **{c.status}** — {c.detail}")
-    lines.append("")
-
-    lines.extend(["## 7. Recommended Profiling Counters", ""])
-    for p in result.recommended_profiling_counters:
-        lines.append(f"{p.priority}. **`{p.counter_name}`** (`{p.target_subsystem}`): {p.rationale}")
-    lines.append("")
-
-    lines.extend(["## 8. Verified Diagnosis & Software Recommendations", ""])
-    for cl in result.narrative.diagnosis_claims:
-        lines.append(f"- [{cl.claim_id}] {cl.text} (`evidence: {', '.join(cl.evidence_ids)}`)")
-    for rec in result.narrative.recommendations:
-        lines.append(f"- [{rec.rec_id} | `{rec.action_type}`] {rec.text} (`evidence: {', '.join(rec.evidence_ids)}`)")
-    lines.append("")
-
-    return "\n".join(lines)
-
-
-def render_analysis_html(
-    *,
-    result: ResultEvidenceIR,
-    hw: HardwarePerformanceIR | None,
-    workload: WorkloadIR | None,
-) -> str:
-    """Render 100% offline self-contained interactive HTML report (zero CDN, pure HTML5/CSS3/JS)."""
+) -> dict[str, Any]:
+    """Assemble deterministic view-model context shared by Jinja2 templates and stdlib fallback."""
     wl_id = workload.workload_id if workload is not None else "missing_workload"
     hw_profile = hw.profile_id if hw is not None else "missing_hardware"
     hw_name = hw.display_name if hw is not None else "N/A"
@@ -199,79 +89,367 @@ def render_analysis_html(
         "CANCELLED": "muted",
     }.get(result.result_verdict.value, "muted")
 
-    watermark_html = (
-        '<span class="badge warn">SCENARIO_ASSUMED</span>' if result.scenario_watermark else ""
-    )
-
-    op_rows = []
-    cap_cards = []
+    operator_rows: list[dict[str, str]] = []
+    capacity_cards: list[dict[str, Any]] = []
     for op in result.operator_results:
-        op_rows.append(
-            f"<tr><td><code>{html.escape(op.op_id)}</code></td>"
-            f"<td>{html.escape(op.engine)}</td>"
-            f"<td>{html.escape(op.solver_mode.value)}</td>"
-            f"<td class='num'>{html.escape(_fmt_ki(op.t_total))}</td>"
-            f"<td class='num'>{html.escape(_fmt_pct(op.dual_mac_util.eta_eff_engine))}</td>"
-            f"<td class='num'>{html.escape(_fmt_pct(op.dual_mac_util.eta_exec_engine))}</td>"
-            f"<td class='num'>{op.ddr_total_bytes / (1024**2):.2f} MiB</td>"
-            f"<td class='num'>{op.ddr_avg_bw:.2f} B/c</td>"
-            f"<td>{html.escape(op.primary_bottleneck.value)}</td></tr>"
+        operator_rows.append(
+            {
+                "op_id": op.op_id,
+                "engine": op.engine,
+                "solver_mode": op.solver_mode.value,
+                "t_total_ki": _fmt_ki(op.t_total),
+                "eta_eff": _fmt_pct(op.dual_mac_util.eta_eff_engine),
+                "eta_exec": _fmt_pct(op.dual_mac_util.eta_exec_engine),
+                "ddr_mib": f"{op.ddr_total_bytes / (1024**2):.2f}",
+                "ddr_bw": f"{op.ddr_avg_bw:.2f}",
+                "s_hide_ddr": _fmt_num(op.s_hiding_line_ddr, 0) if op.is_mac_op else "N/A",
+                "bottleneck": op.primary_bottleneck.value,
+            }
         )
-        bars = []
+        bars: list[dict[str, str]] = []
         for cb in op.capacity_budgets:
             pct = min(100.0, (cb.peak_bytes / cb.capacity_bytes * 100.0)) if cb.capacity_bytes > 0 else 0.0
-            st = "good" if cb.within_capacity else "bad"
             bars.append(
-                f"<div class='cap-row'><div class='cap-head'><span>{html.escape(cb.memory_space)}</span>"
-                f"<span class='{st}'>{cb.peak_bytes:,} / {cb.capacity_bytes:,} B ({pct:.1f}%)</span></div>"
-                f"<div class='bar'><i style='width:{pct:.1f}%' class='{st}'></i></div></div>"
+                {
+                    "memory_space": cb.memory_space,
+                    "status": "good" if cb.within_capacity else "bad",
+                    "peak_fmt": f"{cb.peak_bytes:,}",
+                    "cap_fmt": f"{cb.capacity_bytes:,}",
+                    "pct_fmt": f"{pct:.1f}",
+                }
             )
-        cap_cards.append(f"<div class='card'><h4>{html.escape(op.op_id)} SRAM/FIFO Budgets</h4>{''.join(bars)}</div>")
+        capacity_cards.append({"op_id": op.op_id, "bars": bars})
 
-    wf_rows = []
-    for wf in result.waterfall_7step:
-        wf_rows.append(
-            f"<tr><td>{wf.step_index}</td><td>{html.escape(wf.name)}</td>"
-            f"<td class='num'>{wf.cumulative_cycles:,.2f}</td>"
-            f"<td class='num'>{wf.delta_cycles:,.2f}</td>"
-            f"<td class='num'>{wf.delta_util_loss * 100.0:.2f} pp</td></tr>"
+    waterfall_rows = [
+        {
+            "step_index": wf.step_index,
+            "name": wf.name,
+            "cum_fmt": f"{wf.cumulative_cycles:,.2f}",
+            "delta_fmt": f"{wf.delta_cycles:,.2f}",
+            "loss_fmt": f"{wf.delta_util_loss * 100.0:.2f}",
+        }
+        for wf in result.waterfall_7step
+    ]
+    counterfactual_rows = [
+        {
+            "loss_source": cf.loss_source,
+            "delta_fmt": f"{cf.marginal_delta_cycles:,.2f}",
+            "gain_fmt": f"{cf.marginal_delta_util * 100.0:.2f}",
+        }
+        for cf in result.counterfactual_sensitivity
+    ]
+    interval = None
+    if result.total_cycles_interval is not None:
+        iv = result.total_cycles_interval
+        interval = {
+            "low_fmt": f"{iv.low:,.2f}",
+            "high_fmt": f"{iv.high:,.2f}",
+            "parameter": iv.parameter,
+        }
+
+    return {
+        "wl_id": wl_id,
+        "run_id": result.run_id,
+        "verdict": result.result_verdict.value,
+        "verdict_cls": verdict_cls,
+        "run_mode": result.run_mode.value,
+        "scenario_watermark": result.scenario_watermark,
+        "solver_mode": result.solver_mode.value,
+        "hw_profile": hw_profile,
+        "hw_name": hw_name,
+        "hw_deploy": hw_deploy,
+        "hw_sha": hw_sha,
+        "clock_ghz_fmt": f"{clock_ghz:.1f}",
+        "optimality_level": result.optimality_level.value,
+        "coverage_tag": result.coverage_tag.value,
+        "primary_bottleneck": result.primary_bottleneck.value,
+        "total_cycles_ki": _fmt_ki(result.total_cycles),
+        "total_time_ms_fmt": _fmt_num(result.total_time_ms, 4),
+        "t_phys_abs_lb_ki": _fmt_ki(result.lower_bounds.t_phys_abs_lb),
+        "t_lb_pi_ki": _fmt_ki(result.lower_bounds.t_lb_pi),
+        "t_lb_best_found_ki": _fmt_ki(result.lower_bounds.t_lb_best_found),
+        "agg_eta_eff": _fmt_pct(result.aggregate_mac_util.eta_eff_engine),
+        "agg_eta_exec": _fmt_pct(result.aggregate_mac_util.eta_exec_engine),
+        "agg_eta_shape": _fmt_pct(result.aggregate_mac_util.eta_shape),
+        "interval": interval,
+        "legality_diagnostics": [
+            {
+                "code": d.code,
+                "subsystem": d.subsystem,
+                "op_id": d.op_id,
+                "message": d.message,
+                "observed": str(d.observed),
+                "limit": str(d.limit),
+            }
+            for d in result.legality_diagnostics
+        ],
+        "unresolved_items": [
+            {
+                "item_id": u.item_id,
+                "subsystem": u.subsystem,
+                "status": u.status,
+                "description": u.description,
+            }
+            for u in result.unresolved_items
+        ],
+        "missing_inputs_checklist": list(result.missing_inputs_checklist),
+        "operator_rows": operator_rows,
+        "capacity_cards": capacity_cards,
+        "waterfall_rows": waterfall_rows,
+        "counterfactual_rows": counterfactual_rows,
+        "gate_rows": [
+            {
+                "gate_id": g.gate_id,
+                "status": "PASS" if g.passed else "FAIL",
+                "violations": list(g.violations),
+            }
+            for g in result.gate_results
+        ],
+        "conservation_rows": [
+            {
+                "check_id": c.check_id,
+                "name": c.name,
+                "status": c.status,
+                "detail": c.detail,
+            }
+            for c in result.conservation_report.checks
+        ],
+        "profiling_rows": [
+            {
+                "priority": p.priority,
+                "counter_name": p.counter_name,
+                "target_subsystem": p.target_subsystem,
+                "rationale": p.rationale,
+            }
+            for p in result.recommended_profiling_counters
+        ],
+        "claim_rows": [
+            {
+                "claim_id": cl.claim_id,
+                "text": cl.text,
+                "evidence_joined": ", ".join(cl.evidence_ids),
+            }
+            for cl in result.narrative.diagnosis_claims
+        ],
+        "rec_rows": [
+            {
+                "rec_id": rec.rec_id,
+                "action_type": rec.action_type,
+                "text": rec.text,
+                "evidence_joined": ", ".join(rec.evidence_ids),
+            }
+            for rec in result.narrative.recommendations
+        ],
+        "embedded_json": _safe_json_for_script_tag(result),
+    }
+
+
+def _render_summary_markdown_stdlib(ctx: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# AI Accelerator Performance Analysis Report — `{ctx['wl_id']}`",
+        "",
+        f"- **Run ID**: `{ctx['run_id']}`",
+        f"- **Result Verdict**: `{ctx['verdict']}`",
+        f"- **Run Mode**: `{ctx['run_mode']}`"
+        + (" **`[SCENARIO_ASSUMED]`**" if ctx["scenario_watermark"] else ""),
+        f"- **Solver Mode**: `{ctx['solver_mode']}`",
+        f"- **Hardware Profile**: `{ctx['hw_profile']}` (`{ctx['hw_name']}`, `deployment_status={ctx['hw_deploy']}`, Commit `{ctx['hw_sha']}`)",
+        f"- **Optimality Level**: `{ctx['optimality_level']}`",
+        f"- **Coverage Tag**: `{ctx['coverage_tag']}`",
+        f"- **Primary Bottleneck**: `{ctx['primary_bottleneck']}`",
+        "",
+        "## 1. Core Performance KPIs",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| Total Cycles | {ctx['total_cycles_ki']} |",
+        f"| Total Time (@ {ctx['clock_ghz_fmt']} GHz) | {ctx['total_time_ms_fmt']} ms |",
+        f"| `T_phys_abs_lb` (Mapping-Independent) | {ctx['t_phys_abs_lb_ki']} |",
+        f"| `T_lb(pi)` (Graham Conditioned) | {ctx['t_lb_pi_ki']} |",
+        f"| `T_lb_best_found` | {ctx['t_lb_best_found_ki']} |",
+        f"| Aggregate Effective MAC Util (`eta_eff`) | {ctx['agg_eta_eff']} |",
+        f"| Aggregate Executed MAC Util (`eta_exec`) | {ctx['agg_eta_exec']} |",
+        f"| Shape Efficiency (`eta_shape`) | {ctx['agg_eta_shape']} |",
+        "",
+    ]
+
+    if ctx["interval"] is not None:
+        iv = ctx["interval"]
+        lines.extend(
+            [
+                "## 2. Unresolved TBD Interval Bounds (`PARTIAL`)",
+                "",
+                f"- Total Cycles Interval: `[{iv['low_fmt']}, {iv['high_fmt']}]` cycles (parameter: `{iv['parameter']}`)",
+            ]
         )
+        for u in ctx["unresolved_items"]:
+            lines.append(f"- `{u['item_id']}` ({u['subsystem']}, `{u['status']}`): {u['description']}")
+        lines.append("")
 
-    cf_rows = []
-    for cf in result.counterfactual_sensitivity:
-        cf_rows.append(
-            f"<tr><td>{html.escape(cf.loss_source)}</td>"
-            f"<td class='num'>{cf.marginal_delta_cycles:,.2f}</td>"
-            f"<td class='num'>+{cf.marginal_delta_util * 100.0:.2f} pp</td></tr>"
+    if ctx["legality_diagnostics"]:
+        lines.extend(["## Legality Diagnostics (`INVALID`)", ""])
+        for d in ctx["legality_diagnostics"]:
+            lines.append(
+                f"- **`{d['code']}`** [{d['subsystem']} / `{d['op_id']}`]: {d['message']} "
+                f"(observed=`{d['observed']}`, limit=`{d['limit']}`)"
+            )
+        lines.append("")
+
+    if ctx["missing_inputs_checklist"]:
+        lines.extend(["## Missing Inputs Checklist (Tier C)", ""])
+        for item in ctx["missing_inputs_checklist"]:
+            lines.append(f"- {item}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 3. Per-Operator Breakdown",
+            "",
+            "| Operator | Engine | Mode | Total Cycles | `eta_eff` | `eta_exec` | DDR Total (MiB) | Avg DDR BW (B/c) | `S_hide(DDR)` | Bottleneck |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    )
+    for op in ctx["operator_rows"]:
+        lines.append(
+            f"| `{op['op_id']}` | `{op['engine']}` | `{op['solver_mode']}` | {op['t_total_ki']} | "
+            f"{op['eta_eff']} | {op['eta_exec']} | {op['ddr_mib']} | {op['ddr_bw']} | "
+            f"{op['s_hide_ddr']} | `{op['bottleneck']}` |"
         )
+    lines.append("")
 
-    diag_items = "".join(
-        f"<li><code>{html.escape(d.code)}</code> [{html.escape(d.subsystem)}]: {html.escape(d.message)}</li>"
-        for d in result.legality_diagnostics
+    lines.extend(
+        [
+            "## 4. 7-Step Conservative Ordered Waterfall (`additive=true`)",
+            "",
+            "| Step | Stage | Cumulative Cycles | Delta Cycles | Delta Util Loss |",
+            "|---:|---|---:|---:|---:|",
+        ]
     )
-    unres_items = "".join(
-        f"<li><code>{html.escape(u.item_id)}</code> ({html.escape(u.status)}): {html.escape(u.description)}</li>"
-        for u in result.unresolved_items
+    for wf in ctx["waterfall_rows"]:
+        lines.append(
+            f"| {wf['step_index']} | {wf['name']} | {wf['cum_fmt']} | {wf['delta_fmt']} | {wf['loss_fmt']} pp |"
+        )
+    lines.append("")
+
+    lines.extend(
+        [
+            "## 5. Independent Counterfactual Marginal Sensitivity (`additive=false`, Non-Additive)",
+            "",
+            "| Loss Source | Marginal Delta Cycles | Marginal Util Gain |",
+            "|---|---:|---:|",
+        ]
     )
-    missing_items = "".join(
-        f"<li>{html.escape(m)}</li>" for m in result.missing_inputs_checklist
+    for cf in ctx["counterfactual_rows"]:
+        lines.append(f"| {cf['loss_source']} | {cf['delta_fmt']} | +{cf['gain_fmt']} pp |")
+    lines.append("")
+
+    lines.extend(["## 6. Gate Verification & Conservation Status", ""])
+    for g in ctx["gate_rows"]:
+        lines.append(f"- `{g['gate_id']}`: **{g['status']}**")
+        for v in g["violations"]:
+            lines.append(f"  - Violation: {v}")
+    for c in ctx["conservation_rows"]:
+        lines.append(f"- `{c['check_id']}` ({c['name']}): **{c['status']}** — {c['detail']}")
+    lines.append("")
+
+    lines.extend(["## 7. Recommended Profiling Counters", ""])
+    for p in ctx["profiling_rows"]:
+        lines.append(f"{p['priority']}. **`{p['counter_name']}`** (`{p['target_subsystem']}`): {p['rationale']}")
+    lines.append("")
+
+    lines.extend(["## 8. Verified Diagnosis & Software Recommendations", ""])
+    for cl in ctx["claim_rows"]:
+        lines.append(f"- [{cl['claim_id']}] {cl['text']} (`evidence: {cl['evidence_joined']}`)")
+    for rec in ctx["rec_rows"]:
+        lines.append(f"- [{rec['rec_id']} | `{rec['action_type']}`] {rec['text']} (`evidence: {rec['evidence_joined']}`)")
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+def _html_escape(value: Any) -> str:
+    """Escape HTML text identically to Jinja2/MarkupSafe autoescape."""
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace(">", "&gt;")
+        .replace("<", "&lt;")
+        .replace("'", "&#39;")
+        .replace('"', "&#34;")
     )
+
+
+def _render_analysis_html_stdlib(ctx: dict[str, Any]) -> str:
+    esc = _html_escape
+    watermark_html = '<span class="badge warn">SCENARIO_ASSUMED</span>' if ctx["scenario_watermark"] else ""
+
+    op_rows = [
+        (
+            f"<tr><td><code>{esc(op['op_id'])}</code></td>"
+            f"<td>{esc(op['engine'])}</td>"
+            f"<td>{esc(op['solver_mode'])}</td>"
+            f"<td class='num'>{esc(op['t_total_ki'])}</td>"
+            f"<td class='num'>{esc(op['eta_eff'])}</td>"
+            f"<td class='num'>{esc(op['eta_exec'])}</td>"
+            f"<td class='num'>{esc(op['ddr_mib'])} MiB</td>"
+            f"<td class='num'>{esc(op['ddr_bw'])} B/c</td>"
+            f"<td>{esc(op['bottleneck'])}</td></tr>"
+        )
+        for op in ctx["operator_rows"]
+    ]
+    cap_cards = []
+    for card in ctx["capacity_cards"]:
+        bars = [
+            (
+                f"<div class='cap-row'><div class='cap-head'><span>{esc(b['memory_space'])}</span>"
+                f"<span class='{esc(b['status'])}'>{esc(b['peak_fmt'])} / {esc(b['cap_fmt'])} B ({esc(b['pct_fmt'])}%)</span></div>"
+                f"<div class='bar'><i style='width:{esc(b['pct_fmt'])}%' class='{esc(b['status'])}'></i></div></div>"
+            )
+            for b in card["bars"]
+        ]
+        cap_cards.append(f"<div class='card'><h4>{esc(card['op_id'])} SRAM/FIFO Budgets</h4>{''.join(bars)}</div>")
+
+    wf_rows = [
+        (
+            f"<tr><td>{wf['step_index']}</td><td>{esc(wf['name'])}</td>"
+            f"<td class='num'>{esc(wf['cum_fmt'])}</td>"
+            f"<td class='num'>{esc(wf['delta_fmt'])}</td>"
+            f"<td class='num'>{esc(wf['loss_fmt'])} pp</td></tr>"
+        )
+        for wf in ctx["waterfall_rows"]
+    ]
+    cf_rows = [
+        (
+            f"<tr><td>{esc(cf['loss_source'])}</td>"
+            f"<td class='num'>{esc(cf['delta_fmt'])}</td>"
+            f"<td class='num'>+{esc(cf['gain_fmt'])} pp</td></tr>"
+        )
+        for cf in ctx["counterfactual_rows"]
+    ]
+
     banner_extra = ""
-    if diag_items:
+    if ctx["legality_diagnostics"]:
+        diag_items = "".join(
+            f"<li><code>{esc(d['code'])}</code> [{esc(d['subsystem'])}]: {esc(d['message'])}</li>"
+            for d in ctx["legality_diagnostics"]
+        )
         banner_extra += f"<div class='alert bad'><strong>Constraint Diagnostics (INVALID):</strong><ul>{diag_items}</ul></div>"
-    if unres_items:
+    if ctx["unresolved_items"]:
+        unres_items = "".join(
+            f"<li><code>{esc(u['item_id'])}</code> ({esc(u['status'])}): {esc(u['description'])}</li>"
+            for u in ctx["unresolved_items"]
+        )
         banner_extra += f"<div class='alert warn'><strong>Unresolved TBD/Conflicted Items:</strong><ul>{unres_items}</ul></div>"
-    if missing_items:
+    if ctx["missing_inputs_checklist"]:
+        missing_items = "".join(f"<li>{esc(m)}</li>" for m in ctx["missing_inputs_checklist"])
         banner_extra += f"<div class='alert warn'><strong>Missing Inputs Checklist (Tier C PARTIAL):</strong><ul>{missing_items}</ul></div>"
-
-    embedded_json = _safe_json_for_script_tag(result)
 
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Perf Agent Report — {html.escape(wl_id)}</title>
+<title>Perf Agent Report — {esc(ctx['wl_id'])}</title>
 <style>
 :root{{--bg:#f4f6fa;--card:#fff;--ink:#172033;--muted:#64748b;--line:#e2e8f0;--blue:#2563eb;--teal:#0f9d8a;--orange:#d97706;--red:#dc2626}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 system-ui,-apple-system,sans-serif}}
@@ -299,14 +477,14 @@ th{{background:#f8fafc;color:#475569}}.num{{text-align:right;font-variant-numeri
 <body>
 <div class="wrap">
   <header class="hero">
-    <h1>AI Accelerator Performance Report · {html.escape(wl_id)}</h1>
-    <p>{html.escape(hw_name)} ({html.escape(hw_profile)}) · hw_cfg Commit <code>{html.escape(hw_sha)}</code> · Run <code>{html.escape(result.run_id)}</code></p>
-    <span class="badge {verdict_cls}">Verdict: {html.escape(result.result_verdict.value)}</span>
-    <span class="badge">Run Mode: {html.escape(result.run_mode.value)}</span>
-    <span class="badge">Solver: {html.escape(result.solver_mode.value)}</span>
-    <span class="badge">Deployment: {html.escape(hw_deploy)}</span>
-    <span class="badge">Optimality: {html.escape(result.optimality_level.value)}</span>
-    <span class="badge">Coverage: {html.escape(result.coverage_tag.value)}</span>
+    <h1>AI Accelerator Performance Report · {esc(ctx['wl_id'])}</h1>
+    <p>{esc(ctx['hw_name'])} ({esc(ctx['hw_profile'])}) · hw_cfg Commit <code>{esc(ctx['hw_sha'])}</code> · Run <code>{esc(ctx['run_id'])}</code></p>
+    <span class="badge {esc(ctx['verdict_cls'])}">Verdict: {esc(ctx['verdict'])}</span>
+    <span class="badge">Run Mode: {esc(ctx['run_mode'])}</span>
+    <span class="badge">Solver: {esc(ctx['solver_mode'])}</span>
+    <span class="badge">Deployment: {esc(ctx['hw_deploy'])}</span>
+    <span class="badge">Optimality: {esc(ctx['optimality_level'])}</span>
+    <span class="badge">Coverage: {esc(ctx['coverage_tag'])}</span>
     {watermark_html}
   </header>
 
@@ -321,10 +499,10 @@ th{{background:#f8fafc;color:#475569}}.num{{text-align:right;font-variant-numeri
 
   <section id="tab-overview">
     <div class="grid g4">
-      <div class="card kpi"><div class="k">Total Cycles</div><div class="v">{html.escape(_fmt_ki(result.total_cycles))}</div><div class="sub">{_fmt_num(result.total_time_ms, 4)} ms @ {clock_ghz:.1f} GHz</div></div>
-      <div class="card kpi"><div class="k">Effective MAC Util (eta_eff)</div><div class="v">{html.escape(_fmt_pct(result.aggregate_mac_util.eta_eff_engine))}</div><div class="sub">Executed: {html.escape(_fmt_pct(result.aggregate_mac_util.eta_exec_engine))}</div></div>
-      <div class="card kpi"><div class="k">Graham Lower Bound T_lb(pi)</div><div class="v">{html.escape(_fmt_ki(result.lower_bounds.t_lb_pi))}</div><div class="sub">Abs LB: {html.escape(_fmt_ki(result.lower_bounds.t_phys_abs_lb))}</div></div>
-      <div class="card kpi"><div class="k">Primary Bottleneck</div><div class="v" style="font-size:17px">{html.escape(result.primary_bottleneck.value)}</div><div class="sub">Coverage: {html.escape(result.coverage_tag.value)}</div></div>
+      <div class="card kpi"><div class="k">Total Cycles</div><div class="v">{esc(ctx['total_cycles_ki'])}</div><div class="sub">{esc(ctx['total_time_ms_fmt'])} ms @ {esc(ctx['clock_ghz_fmt'])} GHz</div></div>
+      <div class="card kpi"><div class="k">Effective MAC Util (eta_eff)</div><div class="v">{esc(ctx['agg_eta_eff'])}</div><div class="sub">Executed: {esc(ctx['agg_eta_exec'])}</div></div>
+      <div class="card kpi"><div class="k">Graham Lower Bound T_lb(pi)</div><div class="v">{esc(ctx['t_lb_pi_ki'])}</div><div class="sub">Abs LB: {esc(ctx['t_phys_abs_lb_ki'])}</div></div>
+      <div class="card kpi"><div class="k">Primary Bottleneck</div><div class="v" style="font-size:17px">{esc(ctx['primary_bottleneck'])}</div><div class="sub">Coverage: {esc(ctx['coverage_tag'])}</div></div>
     </div>
     <div class="grid g2">
       <div class="card">
@@ -356,7 +534,7 @@ th{{background:#f8fafc;color:#475569}}.num{{text-align:right;font-variant-numeri
     </div>
   </section>
 </div>
-<script id="irData" type="application/json">{embedded_json}</script>
+<script id="irData" type="application/json">{ctx['embedded_json']}</script>
 <script>
 'use strict';
 function showTab(name, btn) {{
@@ -372,3 +550,43 @@ document.getElementById('irPreview').textContent = JSON.stringify(JSON.parse(raw
 </body>
 </html>
 """
+
+
+def render_summary_markdown(
+    *,
+    result: ResultEvidenceIR,
+    hw: HardwarePerformanceIR | None,
+    workload: WorkloadIR | None,
+) -> str:
+    """Deterministically render summary.md via Jinja2 (with pure-stdlib fallback when Jinja2 is absent)."""
+    ctx = _build_report_context(result=result, hw=hw, workload=workload)
+    jinja2 = _load_jinja2()
+    if jinja2 is not None and (_TEMPLATES_DIR / "summary.md.j2").is_file():
+        env = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(_TEMPLATES_DIR)),
+            autoescape=False,
+            trim_blocks=True,
+            lstrip_blocks=True,
+            keep_trailing_newline=True,
+        )
+        return str(env.get_template("summary.md.j2").render(**ctx))
+    return _render_summary_markdown_stdlib(ctx)
+
+
+def render_analysis_html(
+    *,
+    result: ResultEvidenceIR,
+    hw: HardwarePerformanceIR | None,
+    workload: WorkloadIR | None,
+) -> str:
+    """Render 100% offline self-contained interactive HTML via Jinja2 (with pure-stdlib fallback)."""
+    ctx = _build_report_context(result=result, hw=hw, workload=workload)
+    jinja2 = _load_jinja2()
+    if jinja2 is not None and (_TEMPLATES_DIR / "analysis.html.j2").is_file():
+        env = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(_TEMPLATES_DIR)),
+            autoescape=True,
+            keep_trailing_newline=True,
+        )
+        return str(env.get_template("analysis.html.j2").render(**ctx))
+    return _render_analysis_html_stdlib(ctx)
