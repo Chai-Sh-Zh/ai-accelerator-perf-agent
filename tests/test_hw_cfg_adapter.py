@@ -22,16 +22,42 @@ from perf_agent.ir.base import (
 )
 
 
-def _discover_live_hw_cfg() -> Path | None:
+def _safe_is_hw_cfg_repo(cand: Path) -> bool:
+    try:
+        return (
+            cand.is_dir()
+            and (cand / "hardware_spec.h").exists()
+            and (cand / "tools" / "check.sh").exists()
+        )
+    except OSError:
+        return False
+
+
+def _discover_live_hw_cfg(search_parent: Path | None = None) -> Path | None:
     env_dir = os.environ.get("PERF_AGENT_HW_CFG_DIR")
     if env_dir:
         p = Path(env_dir)
-        return p if p.exists() else None
-    repo_parent = Path(__file__).resolve().parents[2]
-    if repo_parent.is_dir():
-        for cand in sorted(repo_parent.iterdir()):
-            if cand.is_dir() and (cand / "hardware_spec.h").exists() and (cand / "tools" / "check.sh").exists():
-                return cand
+        try:
+            return p if p.exists() else None
+        except OSError:
+            return None
+    repo_parent = search_parent if search_parent is not None else Path(__file__).resolve().parents[2]
+    try:
+        if not repo_parent.is_dir():
+            return None
+    except OSError:
+        return None
+    for preferred_name in ("hw_cfg_gerrit_work", "hw_cfg"):
+        cand = repo_parent / preferred_name
+        if _safe_is_hw_cfg_repo(cand):
+            return cand
+    try:
+        entries = sorted(repo_parent.iterdir())
+    except OSError:
+        return None
+    for cand in entries:
+        if _safe_is_hw_cfg_repo(cand):
+            return cand
     return None
 
 

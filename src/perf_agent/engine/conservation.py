@@ -159,12 +159,15 @@ class ConservationValidator:
                     f"{res.op_id}:L0_Wgt_rd({l0_rd_map.get('Wgt', 0.0):.2f})!=wr({l0_wr_map.get('Wgt', 0.0):.2f})"
                 )
             # Ensure L0 Wgt does not double-count L0 Act when MAC op has positive Act
+            # (broadcast: L0_Wgt == L1_rd_Wgt * slices; unicast: L0_Wgt == L1_rd_Wgt)
             if res.is_mac_op and l0_wr_map.get("Wgt", 0.0) > 0.0:
                 l1_rd_wgt = led.l3_phys_mem_rd_bytes.get("L1", {}).get("Wgt", 0.0)
                 slices = hw.configured_spec.num_slices
-                if abs(l0_wr_map["Wgt"] - l1_rd_wgt * slices) > max(1.0, l0_wr_map["Wgt"]) * EPS_REL:
+                matches_broadcast = abs(l0_wr_map["Wgt"] - l1_rd_wgt * slices) <= max(1.0, l0_wr_map["Wgt"]) * EPS_REL
+                matches_unicast = abs(l0_wr_map["Wgt"] - l1_rd_wgt) <= max(1.0, l0_wr_map["Wgt"]) * EPS_REL
+                if not (matches_broadcast or matches_unicast):
                     traffic_violations.append(
-                        f"{res.op_id}:L0_Wgt({l0_wr_map['Wgt']:.2f})!=L1_rd_Wgt*slices({l1_rd_wgt * slices:.2f})"
+                        f"{res.op_id}:L0_Wgt({l0_wr_map['Wgt']:.2f})!=L1_rd_Wgt*fanout({l1_rd_wgt:.2f}*{slices}|1)"
                     )
 
         c3_ok = (len(cap_violations) == 0) and (len(traffic_violations) == 0)

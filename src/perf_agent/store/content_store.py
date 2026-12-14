@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from perf_agent import __version__ as ENGINE_VERSION
 from perf_agent.ir.base import canonical_json, sha256_bytes, sha256_obj
 from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.mapping import MappingIR
@@ -64,11 +65,9 @@ class ContentAddressedStore:
         return sha256_obj(
             {
                 "schema_version": self.SCHEMA_VERSION,
+                "engine_version": ENGINE_VERSION,
                 "workload": workload,
-                "hw_profile_id": hw.profile_id if hw is not None else None,
-                "hw_cfg_commit_sha": hw.hw_cfg_commit_sha if hw is not None else None,
-                "hw_cfg_files_sha256": hw.hw_cfg_files_sha256 if hw is not None else {},
-                "calibration_version": hw.measured_effective.calibration_version if hw is not None else None,
+                "hardware_effective": hw.canonical_identity_payload() if hw is not None else None,
                 "mapping": mapping,
                 "run_mode": run_mode,
                 "assumption_overrides": assumption_overrides,

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from perf_agent import __version__ as ENGINE_VERSION
 from perf_agent.engine.attribution import (
     build_counterfactual_marginal_sensitivity,
     build_recommended_profiling_counters,
@@ -146,7 +147,19 @@ def run_perf_analysis(
     cur_mapping = mapping
 
     def _compute_run_id(wl: WorkloadIR | None, hw_ir: HardwarePerformanceIR | None, mp: MappingIR) -> str:
-        return f"run_{sha256_obj({'workload': wl, 'hw_profile_id': hw_ir.profile_id if hw_ir else None, 'hw_commit': hw_ir.hw_cfg_commit_sha if hw_ir else None, 'mapping': mp, 'run_mode': run_mode.value, 'overrides': overrides})[:16]}"
+        return (
+            "run_"
+            + sha256_obj(
+                {
+                    "engine_version": ENGINE_VERSION,
+                    "workload": wl,
+                    "hardware_effective": hw_ir.canonical_identity_payload() if hw_ir is not None else None,
+                    "mapping": mp,
+                    "run_mode": run_mode.value,
+                    "overrides": overrides,
+                }
+            )[:16]
+        )
 
     run_id = _compute_run_id(cur_workload, cur_hw, cur_mapping)
 
@@ -193,6 +206,7 @@ def run_perf_analysis(
             hw=cur_hw,
             run_mode=run_mode,
             assumption_overrides=overrides,
+            mapping=cur_mapping,
         )
 
         if plan.has_tier_c_blocker:
@@ -210,6 +224,7 @@ def run_perf_analysis(
                     hw=cur_hw,
                     run_mode=run_mode,
                     assumption_overrides=overrides,
+                    mapping=cur_mapping,
                 )
 
             if plan.has_tier_c_blocker or cur_workload is None or cur_hw is None:
@@ -317,7 +332,13 @@ def _execute_and_deliver_pipeline(
     while True:
         registry = EvidenceRegistry()
         # Gate 4: Hardware legality check
-        legality = checker.check(cur_workload, cur_hw, cur_mapping)
+        legality = checker.check(
+            cur_workload,
+            cur_hw,
+            cur_mapping,
+            run_mode=run_mode,
+            assumption_overrides=plan.effective_overrides,
+        )
         # In v6-compat mode, L1/L0 overflow warnings do not block unless N0>N1 or non-capacity hard violation
         hard_illegal = not legality.is_legal and (
             cur_mapping.solver_mode == SolverMode.PHYSICS_STRICT
@@ -364,6 +385,7 @@ def _execute_and_deliver_pipeline(
             run_mode=run_mode,
             assumption_overrides=plan.effective_overrides,
             registry=registry,
+            active_tbd_item_ids=plan.unresolved_tbd_item_ids,
         )
         waterfall = build_seven_step_waterfall(solve_out)
         counterfactual = build_counterfactual_marginal_sensitivity(

@@ -5,13 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from perf_agent.ir.base import (
-    EngineType,
     EvidenceType,
     IntervalBound,
     RunMode,
     UnresolvedItem,
 )
 from perf_agent.ir.hardware import HardwarePerformanceIR
+from perf_agent.ir.mapping import MappingIR
+from perf_agent.ir.tbd import (
+    TBD_ITEM_TO_OVERRIDE_KEY,
+    resolve_operator_tbd_item_ids,
+)
 from perf_agent.ir.workload import WorkloadIR
 
 
@@ -24,18 +28,11 @@ class PlanningCheckResult:
     triggers_partial_tbd: bool
     scenario_watermark: bool
     effective_overrides: dict[str, object]
+    unresolved_tbd_item_ids: frozenset[str] = frozenset()
 
     @property
     def has_tier_c_blocker(self) -> bool:
         return len(self.tier_c_missing) > 0
-
-
-_ENGINE_TO_PENDING_ID: dict[EngineType, str] = {
-    EngineType.DVE: "TBD-DVE-SPEC",
-    EngineType.VAE: "TBD-VAE-SPEC",
-    EngineType.TRANS: "TBD-TRANS-BW",
-    EngineType.RVV: "TBD-RVV-ABI",
-}
 
 
 def evaluate_planning_parameters(
@@ -44,6 +41,7 @@ def evaluate_planning_parameters(
     hw: HardwarePerformanceIR | None,
     run_mode: RunMode,
     assumption_overrides: dict[str, object] | None = None,
+    mapping: MappingIR | None = None,
 ) -> PlanningCheckResult:
     """Deterministically execute Tier A derivation, Tier B interval injection, Tier C blocking, and TBD governance."""
     overrides = dict(assumption_overrides or {})
@@ -121,19 +119,18 @@ def evaluate_planning_parameters(
     pending_by_id = {str(item.get("item_id")): item for item in hw.pending_items}
     hit_item_ids: list[str] = []
     for op in workload.operators:
-        for tid in op.tbd_item_ids:
+        om = mapping.mapping_for(op.op_id) if mapping is not None else None
+        for tid in resolve_operator_tbd_item_ids(op, om):
             if tid not in hit_item_ids:
                 hit_item_ids.append(tid)
-        auto_id = _ENGINE_TO_PENDING_ID.get(op.engine_hint)
-        if auto_id and auto_id not in hit_item_ids:
-            hit_item_ids.append(auto_id)
 
     triggers_partial = False
     scenario_watermark = run_mode == RunMode.SCENARIO
+    unresolved_ids: set[str] = set()
 
     for tid in hit_item_ids:
         meta = pending_by_id.get(tid, {})
-        override_key = str(meta.get("scenario_override_key", tid))
+        override_key = str(meta.get("scenario_override_key", TBD_ITEM_TO_OVERRIDE_KEY.get(tid, tid)))
         iv_low = float(meta.get("interval_low", 0.0))
         iv_high = float(meta.get("interval_high", 0.0))
         iv = (
@@ -156,6 +153,7 @@ def evaluate_planning_parameters(
         else:
             # Both official mode AND scenario mode without explicit override MUST trigger PARTIAL
             triggers_partial = True
+            unresolved_ids.add(tid)
 
         unresolved.append(
             UnresolvedItem(
@@ -181,4 +179,5 @@ def evaluate_planning_parameters(
         triggers_partial_tbd=triggers_partial,
         scenario_watermark=scenario_watermark,
         effective_overrides=overrides,
+        unresolved_tbd_item_ids=frozenset(unresolved_ids),
     )

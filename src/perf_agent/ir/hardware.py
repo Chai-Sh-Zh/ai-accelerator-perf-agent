@@ -215,3 +215,24 @@ class HardwarePerformanceIR:
         if self.measured_effective.ddr_n_outstanding is not None:
             return self.measured_effective.ddr_n_outstanding
         return self.tier_b_assumptions.ddr_n_outstanding_default
+
+    def canonical_identity_payload(self) -> dict[str, object]:
+        """Path-invariant canonical hardware identity covering all effective parameters for caching & run_id."""
+        return {
+            "profile_id": self.profile_id,
+            "display_name": self.display_name,
+            "deployment_status": self.deployment_status,
+            "evidence_type": self.evidence_type,
+            "hw_cfg_commit_sha": self.hw_cfg_commit_sha,
+            "hw_cfg_files_sha256": self.hw_cfg_files_sha256,
+            "theoretical_peak": self.theoretical_peak,
+            "configured_spec": self.configured_spec,
+            "measured_effective": self.measured_effective,
+            "tier_b_assumptions": self.tier_b_assumptions,
+            "tae_efficiency": self.tae_efficiency,
+            "hsu_spec": self.hsu_spec,
+            "esu_spec": self.esu_spec,
+            "address_map_regions": self.address_map_regions,
+            "pending_items": self.pending_items,
+            "reference_only": self.reference_only,
+        }

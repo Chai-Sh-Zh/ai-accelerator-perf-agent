@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-accelerator-perf-agent.local/schemas/hardware_performance_ir.schema.json",
+  "title": "HardwarePerformanceIR",
+  "description": "3-Track isolated Hardware Performance IR schema (Section 4.2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "profile_id",
+    "display_name",
+    "deployment_status",
+    "evidence_type",
+    "hw_cfg_commit_sha",
+    "hw_cfg_source_path",
+    "hw_cfg_files_sha256",
+    "theoretical_peak",
+    "configured_spec",
+    "measured_effective",
+    "tier_b_assumptions",
+    "tae_efficiency",
+    "hsu_spec",
+    "esu_spec",
+    "address_map_regions",
+    "pending_items",
+    "reference_only"
+  ],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "display_name": { "type": "string", "minLength": 1 },
+    "deployment_status": {
+      "type": "string",
+      "enum": ["CONFIRMED", "CANDIDATE", "CONFLICTED", "UNKNOWN"]
+    },
+    "evidence_type": { "$ref": "#/$defs/EvidenceType" },
+    "hw_cfg_commit_sha": { "type": "string", "minLength": 1 },
+    "hw_cfg_source_path": { "type": "string" },
+    "hw_cfg_files_sha256": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "theoretical_peak": { "$ref": "#/$defs/TheoreticalPeakTrack" },
+    "configured_spec": { "$ref": "#/$defs/ConfiguredSpecTrack" },
+    "measured_effective": { "$ref": "#/$defs/MeasuredEffectiveTrack" },
+    "tier_b_assumptions": { "$ref": "#/$defs/TierBAssumptions" },
+    "tae_efficiency": { "$ref": "#/$defs/TaeEfficiencyModel" },
+    "hsu_spec": { "$ref": "#/$defs/HsuSpec" },
+    "esu_spec": { "$ref": "#/$defs/EsuSpec" },
+    "address_map_regions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "integer" }
+      }
+    },
+    "pending_items": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "reference_only": { "type": "boolean" }
+  },
+  "$defs": {
+    "EvidenceType": {
+      "type": "string",
+      "enum": [
+        "SPEC", "SPEC(derived)", "ANALYTICAL_DERIVATION",
+        "ESTIMATED", "ASSUMED", "MEASURED", "TBD", "CONFLICTED"
+      ]
+    },
+    "CoverageTag": {
+      "type": "string",
+      "enum": ["anchored", "interpolated", "ref_aligned_only", "extrapolated"]
+    },
+    "OnlineFifoSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_size_bytes", "slot_bytes", "slot_num",
+        "slot_elements", "element_bits", "link_bw_bytes_per_cycle"
+      ],
+      "properties": {
+        "total_size_bytes": { "type": "integer", "minimum": 1 },
+        "slot_bytes": { "type": "integer", "minimum": 1 },
+        "slot_num": { "type": "integer", "minimum": 1 },
+        "slot_elements": { "type": "integer", "minimum": 1 },
+        "element_bits": { "type": "integer", "minimum": 1 },
+        "link_bw_bytes_per_cycle": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "TheoreticalPeakTrack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "num_slices", "clock_ghz", "tae_peak_macs_per_slice",
+        "dve_peak_macs_per_cycle", "ddr_bw_bytes_per_cycle",
+        "l1_bw_bytes_per_cycle", "l0_read_bw_bytes_per_slice",
+        "l0_write_bw_bytes_per_slice", "slice_link_bw_bytes_per_cycle",
+        "tae_vae_link_bw_bytes_per_cycle"
+      ],
+      "properties": {
+        "num_slices": { "type": "integer", "minimum": 1 },
+        "clock_ghz": { "type": "number", "minimum": 0 },
+        "tae_peak_macs_per_slice": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "dve_peak_macs_per_cycle": { "type": "integer", "minimum": 1 },
+        "ddr_bw_bytes_per_cycle": { "type": "number", "minimum": 0 },
+        "l1_bw_bytes_per_cycle": { "type": "number", "minimum": 0 },
+        "l0_read_bw_bytes_per_slice": { "type": "number", "minimum": 0 },
+        "l0_write_bw_bytes_per_slice": { "type": "number", "minimum": 0 },
+        "slice_link_bw_bytes_per_cycle": { "type": "number", "minimum": 0 },
+        "tae_vae_link_bw_bytes_per_cycle": { "type": "number", "minimum": 0 }
+      }
+    },
+    "ConfiguredSpecTrack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hardware_id", "hardware_name", "version", "num_slices", "clock_ghz",
+        "l0_size_bytes", "l0_read_bw_bytes", "l0_write_bw_bytes",
+        "l0_bank_size_bytes", "l0_bank_num", "l0_alignment_size_bytes", "l0_base_addr",
+        "l0_scale_buffer_size_bytes", "l0_scale_buffer_address",
+        "l0_scale_act_slot_bytes", "l0_scale_wgt_slot_bytes",
+        "l1_size_bytes", "l1_bw_bytes", "l1_bank_size_bytes", "l1_bank_num",
+        "l1_alignment_size_bytes", "l1_base_addr",
+        "ddr_capacity_gb", "ddr_bw_bytes", "ddr_latency_cycles", "slice_link_bw_bytes",
+        "online_fifo", "tae_description_size_bytes", "tae_mac_rows", "tae_mac_cols",
+        "tae_lut_depth", "tae_peak_macs_per_slice",
+        "tae_l0_read_path_bw_bytes", "mdma_l0_write_path_bw_bytes",
+        "dve_spec_is_placeholder", "vae_spec_is_placeholder",
+        "vae_lanes_per_slice", "vae_m1_cache_bytes", "dve_peak_macs_per_cycle",
+        "mdma_broadcast_engines"
+      ],
+      "properties": {
+        "hardware_id": { "type": "integer", "minimum": 0 },
+        "hardware_name": { "type": "string", "minLength": 1 },
+        "version": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "num_slices": { "type": "integer", "minimum": 1 },
+        "clock_ghz": { "type": "number", "minimum": 0 },
+        "l0_size_bytes": { "type": "integer", "minimum": 1 },
+        "l0_read_bw_bytes": { "type": "integer", "minimum": 1 },
+        "l0_write_bw_bytes": { "type": "integer", "minimum": 1 },
+        "l0_bank_size_bytes": { "type": "integer", "minimum": 1 },
+        "l0_bank_num": { "type": "integer", "minimum": 1 },
+        "l0_alignment_size_bytes": { "type": "integer", "minimum": 1 },
+        "l0_base_addr": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "l0_scale_buffer_size_bytes": { "type": "integer", "minimum": 0 },
+        "l0_scale_buffer_address": { "type": "integer", "minimum": 0 },
+        "l0_scale_act_slot_bytes": { "type": "integer", "minimum": 0 },
+        "l0_scale_wgt_slot_bytes": { "type": "integer", "minimum": 0 },
+        "l1_size_bytes": { "type": "integer", "minimum": 1 },
+        "l1_bw_bytes": { "type": "integer", "minimum": 1 },
+        "l1_bank_size_bytes": { "type": "integer", "minimum": 1 },
+        "l1_bank_num": { "type": "integer", "minimum": 1 },
+        "l1_alignment_size_bytes": { "type": "integer", "minimum": 1 },
+        "l1_base_addr": { "type": "integer", "minimum": 0 },
+        "ddr_capacity_gb": { "type": "integer", "minimum": 1 },
+        "ddr_bw_bytes": { "type": "integer", "minimum": 1 },
+        "ddr_latency_cycles": { "type": "integer", "minimum": 0 },
+        "slice_link_bw_bytes": { "type": "integer", "minimum": 1 },
+        "online_fifo": { "$ref": "#/$defs/OnlineFifoSpec" },
+        "tae_description_size_bytes": { "type": "integer", "minimum": 0 },
+        "tae_mac_rows": { "type": "integer", "minimum": 1 },
+        "tae_mac_cols": { "type": "integer", "minimum": 1 },
+        "tae_lut_depth": { "type": "integer", "minimum": 0 },
+        "tae_peak_macs_per_slice": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "tae_l0_read_path_bw_bytes": { "type": "integer", "minimum": 1 },
+        "mdma_l0_write_path_bw_bytes": { "type": "integer", "minimum": 1 },
+        "dve_spec_is_placeholder": { "type": "boolean" },
+        "vae_spec_is_placeholder": { "type": "boolean" },
+        "vae_lanes_per_slice": { "type": "integer", "minimum": 1 },
+        "vae_m1_cache_bytes": { "type": "integer", "minimum": 0 },
+        "dve_peak_macs_per_cycle": { "type": "integer", "minimum": 1 },
+        "mdma_broadcast_engines": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "MeasuredEffectiveTrack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calibration_version", "applicable_scope", "coverage_tag",
+        "eta_l1", "ddr_bw_eff_bytes", "ddr_n_outstanding",
+        "tae_vae_online_fifo_eff_bw", "source_trace_id"
+      ],
+      "properties": {
+        "calibration_version": { "type": ["string", "null"] },
+        "applicable_scope": { "type": "string" },
+        "coverage_tag": { "$ref": "#/$defs/CoverageTag" },
+        "eta_l1": { "type": ["number", "null"], "minimum": 0 },
+        "ddr_bw_eff_bytes": { "type": ["number", "null"], "minimum": 0 },
+        "ddr_n_outstanding": { "type": ["integer", "null"], "minimum": 1 },
+        "tae_vae_online_fifo_eff_bw": { "type": ["number", "null"], "minimum": 0 },
+        "source_trace_id": { "type": ["string", "null"] }
+      }
+    },
+    "TierBAssumptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eta_l1_default", "eta_l1_low", "eta_l1_high",
+        "ddr_n_outstanding_default", "ddr_n_outstanding_low", "ddr_n_outstanding_high",
+        "ddr_req_bytes_default", "tae_op_startup_cycles",
+        "tae_op_teardown_cycles", "tae_k_split_drain_cycles"
+      ],
+      "properties": {
+        "eta_l1_default": { "type": "number", "minimum": 0 },
+        "eta_l1_low": { "type": "number", "minimum": 0 },
+        "eta_l1_high": { "type": "number", "minimum": 0 },
+        "ddr_n_outstanding_default": { "type": "integer", "minimum": 1 },
+        "ddr_n_outstanding_low": { "type": "integer", "minimum": 1 },
+        "ddr_n_outstanding_high": { "type": "integer", "minimum": 1 },
+        "ddr_req_bytes_default": { "type": "integer", "minimum": 1 },
+        "tae_op_startup_cycles": { "type": "integer", "minimum": 0 },
+        "tae_op_teardown_cycles": { "type": "integer", "minimum": 0 },
+        "tae_k_split_drain_cycles": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TaeEfficiencyModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mac_rows", "mac_cols", "small_dim_threshold",
+        "k_align_8bit", "m_align_slice", "k_split_drain_cycles"
+      ],
+      "properties": {
+        "mac_rows": { "type": "integer", "minimum": 1 },
+        "mac_cols": { "type": "integer", "minimum": 1 },
+        "small_dim_threshold": { "type": "integer", "minimum": 1 },
+        "k_align_8bit": { "type": "integer", "minimum": 1 },
+        "m_align_slice": { "type": "integer", "minimum": 1 },
+        "k_split_drain_cycles": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HsuSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dispatch_groups", "broadcast_masks", "dve_single_mask", "engine_id_masks"],
+      "properties": {
+        "dispatch_groups": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "broadcast_masks": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "dve_single_mask": { "type": "integer", "minimum": 0 },
+        "engine_id_masks": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "EsuSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["num_counters", "counter_bits", "vae_bypass_operator_modes"],
+      "properties": {
+        "num_counters": { "type": "integer", "minimum": 1 },
+        "counter_bits": { "type": "integer", "minimum": 1 },
+        "vae_bypass_operator_modes": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    }
+  }
+}

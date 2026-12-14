@@ -98,11 +98,25 @@ class TestStateMachineAndModes(unittest.TestCase):
         self.assertEqual(r4.result.result_verdict, ResultVerdict.COMPLETE)
         self.assertEqual(max(t.revision for t in r4.result.state_trace), 1)
 
-        # 5. Scale SRAM overflow (K=8192, g=128) + auto_retile=True -> Revising (rev=1) -> COMPLETE
+        # 5. Scale SRAM overflow (K=8192, g=128) + auto_retile=True -> Revising (rev=1)
+        #    In official mode, W4A16_G128_SCALE triggers TBD-W4A16-G128-BLOCK-QUANT -> PARTIAL + interval;
+        #    in scenario mode with explicit restriction=False override -> COMPLETE + SCENARIO_ASSUMED.
         wl_k8192 = make_q_gate_proj_workload(seq_len=64, k_dim=8192, n_dim=2048, quant_format=QuantFormat.W4A16_G128_SCALE)
-        r5 = run_perf_analysis(workload=wl_k8192, hw=self.hw, mapping=m_auto)
-        self.assertEqual(r5.result.result_verdict, ResultVerdict.COMPLETE)
-        self.assertEqual(max(t.revision for t in r5.result.state_trace), 1)
+        r5_off = run_perf_analysis(workload=wl_k8192, hw=self.hw, mapping=m_auto, run_mode=RunMode.OFFICIAL)
+        self.assertEqual(r5_off.result.result_verdict, ResultVerdict.PARTIAL)
+        self.assertEqual(max(t.revision for t in r5_off.result.state_trace), 1)
+        self.assertIsNotNone(r5_off.result.total_cycles_interval)
+
+        r5_scen = run_perf_analysis(
+            workload=wl_k8192,
+            hw=self.hw,
+            mapping=m_auto,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": False},
+        )
+        self.assertEqual(r5_scen.result.result_verdict, ResultVerdict.COMPLETE)
+        self.assertTrue(r5_scen.result.scenario_watermark)
+        self.assertEqual(max(t.revision for t in r5_scen.result.state_trace), 1)
 
         # 6. Unfixable physical violation (N0 > N1) -> direct pass-through Validating -> Delivering (rev=0) -> INVALID
         m_bad = MappingIR(
@@ -188,13 +202,28 @@ class TestStateMachineAndModes(unittest.TestCase):
         self.assertEqual(r10.result.result_verdict, ResultVerdict.PARTIAL)
         self.assertIsNotNone(r10.result.total_cycles_interval)
 
-        # 11. scenario mode with explicit assumption_override -> COMPLETE + SCENARIO_ASSUMED watermark
-        r11 = run_perf_analysis(
+        # 11. scenario mode with partial override stays PARTIAL; full explicit overrides -> COMPLETE + SCENARIO_ASSUMED
+        r11_partial = run_perf_analysis(
             workload=wl_tbd_vae,
             hw=self.hw,
             mapping=m_two,
             run_mode=RunMode.SCENARIO,
             assumption_overrides={"vae_elem_per_cycle_per_slice": 64.0},
+        )
+        self.assertEqual(r11_partial.result.result_verdict, ResultVerdict.PARTIAL)
+        self.assertTrue(
+            any(u.item_id == "TBD-W4A16-G128-BLOCK-QUANT" for u in r11_partial.result.unresolved_items)
+        )
+
+        r11 = run_perf_analysis(
+            workload=wl_tbd_vae,
+            hw=self.hw,
+            mapping=m_two,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={
+                "vae_elem_per_cycle_per_slice": 64.0,
+                "w4a16_g128_block_quant_restriction": False,
+            },
         )
         self.assertEqual(r11.result.result_verdict, ResultVerdict.COMPLETE)
         self.assertTrue(r11.result.scenario_watermark)

@@ -77,8 +77,8 @@ _IDENTIFIER_STRIP_PATTERNS = (
 _QUANT_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-    r"(?:\s*(B/cycle|B/c|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|cycles|cyc|ms|us|ns|TOPS|MAC/c|MAC/B|OP/B|tok/s|pp|%|K|M|B|s|x|×|c)(?![A-Za-z0-9_])"
-    r"|([A-Za-zµμ/]+)(?![A-Za-z0-9_]))?",
+    r"(?:\s*(GB/s|MB/s|KB/s|B/s|B/cycle|B/c|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|cycles|cyc|ms|us|µs|μs|ns|TOPS|MAC/c|MAC/B|OP/B|tok/s|pp|%|K|M|B|s|x|×|c)(?![A-Za-z0-9_/])"
+    r"|([A-Za-zµμ/]+)(?![A-Za-z0-9_/]))?",
     re.I,
 )
 
@@ -136,67 +136,228 @@ def _candidate_numeric_values(rec: EvidenceRecord) -> list[float]:
     return vals
 
 
+_UNIT_DIMENSION: dict[str, str] = {
+    "cycles": "cycles",
+    "cyc": "cycles",
+    "c": "cycles",
+    "ki": "binary_scale",
+    "k": "binary_scale",
+    "mi": "binary_scale",
+    "m": "binary_scale",
+    "s": "time",
+    "ms": "time",
+    "us": "time",
+    "µs": "time",
+    "μs": "time",
+    "ns": "time",
+    "b": "bytes",
+    "bytes": "bytes",
+    "kb": "bytes",
+    "kib": "bytes",
+    "mb": "bytes",
+    "mib": "bytes",
+    "gb": "bytes",
+    "gib": "bytes",
+    "b/c": "bandwidth",
+    "b/cycle": "bandwidth",
+    "bytes/cycle": "bandwidth",
+    "b/s": "bandwidth",
+    "kb/s": "bandwidth",
+    "mb/s": "bandwidth",
+    "gb/s": "bandwidth",
+    "%": "ratio",
+    "pp": "ratio",
+    "ratio": "ratio",
+    "x": "multiplier",
+    "×": "multiplier",
+    "tops": "tops",
+    "mac/c": "mac_per_cycle",
+    "mac/b": "mac_per_byte",
+    "op/b": "op_per_byte",
+    "tok/s": "tok_per_s",
+    "": "unitless",
+}
+
+_TIME_TO_SECONDS: dict[str, float] = {
+    "s": 1.0,
+    "ms": 1e-3,
+    "us": 1e-6,
+    "µs": 1e-6,
+    "μs": 1e-6,
+    "ns": 1e-9,
+}
+
+_BYTES_SCALE: dict[str, float] = {
+    "b": 1.0,
+    "bytes": 1.0,
+    "kb": 1e3,
+    "kib": 1024.0,
+    "mb": 1e6,
+    "mib": 1024.0 * 1024.0,
+    "gb": 1e9,
+    "gib": float(1024**3),
+}
+
+_BINARY_SCALE: dict[str, float] = {
+    "ki": 1024.0,
+    "k": 1024.0,
+    "mi": 1024.0 * 1024.0,
+    "m": 1024.0 * 1024.0,
+}
+
+_CATEGORY_ALLOWED_DIMS: dict[str, frozenset[str]] = {
+    "latency": frozenset({"cycles", "time"}),
+    "cycles": frozenset({"cycles", "time"}),
+    "bandwidth": frozenset({"bandwidth"}),
+    "traffic": frozenset({"bytes"}),
+    "memory": frozenset({"bytes"}),
+    "capacity": frozenset({"bytes"}),
+    "utilization": frozenset({"ratio", "cycles", "time"}),
+}
+
+_BANDWIDTH_TEXT_RE = re.compile(r"(?:\bbandwidth\b|带宽)", re.I)
+
+
+def _unit_dim(unit: str) -> str:
+    return _UNIT_DIMENSION.get(unit.strip().lower(), "unknown")
+
+
 def _token_matches_evidence(
     tok: ExtractedNumericToken,
     recs: list[EvidenceRecord],
     *,
     clock_ghz: float = 1.0,
 ) -> bool:
-    """Verify whether an extracted number strictly matches any cited EvidenceRecord (exact/half-ULP/unit-aware)."""
-    unit_low = tok.unit.lower()
-    claimed_variants: list[tuple[float, float]] = []  # (value, abs_tolerance)
+    """Verify whether an extracted number strictly matches any cited EvidenceRecord with dimensional compatibility."""
+    unit_low = tok.unit.strip().lower()
+    tok_dim = _unit_dim(unit_low)
+    if tok_dim == "unknown":
+        return False
+
     if tok.is_scientific:
         half_ulp = max(1e-9, abs(tok.value) * (0.5 * (10.0 ** (-tok.decimals)) if tok.decimals > 0 else 1e-9))
     else:
         half_ulp = 0.5 * (10.0 ** (-tok.decimals)) + 1e-9
 
-    if unit_low in {"%", "pp"}:
-        # Allow +-0.01 pp (half-digit rounding tolerance specified in Gate 3)
-        tol = max(0.01 + 1e-9, half_ulp)
-        claimed_variants.append((tok.value, tol))
-        claimed_variants.append((tok.value / 100.0, tol / 100.0))
-    elif unit_low in {"ki", "k", "kib"}:
-        scale = 1024.0
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    elif unit_low in {"mi", "mib"}:
-        scale = 1024.0 * 1024.0
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    elif unit_low == "gib":
-        scale = float(1024**3)
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    elif unit_low == "gb":
-        scale = 1e9
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    elif unit_low == "mb":
-        scale = 1e6
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    elif unit_low == "kb":
-        scale = 1e3
-        claimed_variants.append((tok.value * scale, half_ulp * scale + 1e-6))
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
-    else:
-        # Strict direct match ONLY — NEVER silently multiply unitless/cycles tokens by 1024!
-        claimed_variants.append((tok.value, half_ulp + 1e-6))
+    cycles_per_second = clock_ghz * 1e9
 
-    ms_scale = clock_ghz * 1e6
     for rec in recs:
-        for ev_val in _candidate_numeric_values(rec):
-            if math.isnan(ev_val) or math.isinf(ev_val):
+        rec_unit_low = rec.unit.strip().lower()
+        rec_dim = _unit_dim(rec_unit_low)
+        ev_vals = [v for v in _candidate_numeric_values(rec) if not (math.isnan(v) or math.isinf(v))]
+        if not ev_vals:
+            continue
+
+        if tok_dim == "ratio":
+            is_ratio_rec = rec_dim == "ratio" or (
+                rec_dim == "unitless"
+                and any(k in rec.metric_name.lower() for k in ("pct", "util", "eta", "ratio", "eff"))
+            )
+            if not is_ratio_rec:
                 continue
-            for c_val, tol in claimed_variants:
-                if abs(c_val - ev_val) <= tol:
+            tol = max(0.01 + 1e-9, half_ulp)
+            for ev_val in ev_vals:
+                if rec_unit_low in {"%", "pp"}:
+                    if abs(tok.value - ev_val) <= tol:
+                        return True
+                elif abs(tok.value / 100.0 - ev_val) <= (tol / 100.0) or abs(tok.value - ev_val) <= tol:
                     return True
-            if (
-                rec.unit == "cycles"
-                and unit_low == "ms"
-                and abs(tok.value * ms_scale - ev_val) <= (half_ulp * ms_scale + 1e-6)
-            ):
-                return True
+
+        elif tok_dim == "time":
+            tok_sec = tok.value * _TIME_TO_SECONDS[unit_low]
+            tol_sec = half_ulp * _TIME_TO_SECONDS[unit_low]
+            if rec_dim == "time":
+                rec_scale = _TIME_TO_SECONDS[rec_unit_low]
+                for ev_val in ev_vals:
+                    if abs(tok_sec - ev_val * rec_scale) <= tol_sec + 1e-12:
+                        return True
+            elif rec_dim == "cycles":
+                tok_cyc = tok_sec * cycles_per_second
+                tol_cyc = tol_sec * cycles_per_second + 1e-6
+                for ev_val in ev_vals:
+                    if abs(tok_cyc - ev_val) <= tol_cyc:
+                        return True
+
+        elif tok_dim == "bytes":
+            if rec_dim != "bytes":
+                continue
+            tok_b = tok.value * _BYTES_SCALE[unit_low]
+            tol_b = half_ulp * _BYTES_SCALE[unit_low] + 1e-6
+            rec_scale = _BYTES_SCALE[rec_unit_low]
+            for ev_val in ev_vals:
+                if abs(tok_b - ev_val * rec_scale) <= tol_b:
+                    return True
+
+        elif tok_dim == "binary_scale":
+            if rec_dim not in {"cycles", "bytes", "unitless"}:
+                continue
+            scale = _BINARY_SCALE[unit_low]
+            rec_scale = _BYTES_SCALE[rec_unit_low] if rec_dim == "bytes" else 1.0
+            for ev_val in ev_vals:
+                ev_canon = ev_val * rec_scale
+                if abs(tok.value * scale - ev_canon) <= (half_ulp * scale + 1e-6):
+                    return True
+                if abs(tok.value - ev_canon) <= (half_ulp + 1e-6):
+                    return True
+
+        elif tok_dim == "cycles":
+            if rec_dim == "cycles":
+                for ev_val in ev_vals:
+                    if abs(tok.value - ev_val) <= (half_ulp + 1e-6):
+                        return True
+            elif rec_dim == "time":
+                rec_scale = _TIME_TO_SECONDS[rec_unit_low]
+                for ev_val in ev_vals:
+                    ev_cyc = ev_val * rec_scale * cycles_per_second
+                    if abs(tok.value - ev_cyc) <= (half_ulp + 1e-6):
+                        return True
+
+        elif tok_dim == "bandwidth":
+            if rec_dim != "bandwidth":
+                continue
+
+            def _bw_to_bytes_per_sec(val: float, u: str) -> float:
+                if u in {"b/c", "b/cycle", "bytes/cycle"}:
+                    return val * cycles_per_second
+                if u == "gb/s":
+                    return val * 1e9
+                if u == "mb/s":
+                    return val * 1e6
+                if u == "kb/s":
+                    return val * 1e3
+                return val  # b/s
+
+            tok_bps = _bw_to_bytes_per_sec(tok.value, unit_low)
+            tol_bps = _bw_to_bytes_per_sec(half_ulp, unit_low) + 1e-3
+            for ev_val in ev_vals:
+                ev_bps = _bw_to_bytes_per_sec(ev_val, rec_unit_low)
+                if abs(tok_bps - ev_bps) <= tol_bps:
+                    return True
+
+        elif tok_dim == "multiplier":
+            is_mult_rec = rec_dim == "multiplier" or (
+                rec_dim == "unitless"
+                and any(k in rec.metric_name.lower() for k in ("margin", "ratio", "speedup", "factor"))
+            )
+            if not is_mult_rec:
+                continue
+            for ev_val in ev_vals:
+                if abs(tok.value - ev_val) <= (half_ulp + 1e-6):
+                    return True
+
+        elif tok_dim == "unitless":
+            for ev_val in ev_vals:
+                if abs(tok.value - ev_val) <= (half_ulp + 1e-6):
+                    return True
+
+        else:
+            # Specific rate dimensions (TOPS, MAC/c, MAC/B, OP/B, tok/s) require exact dimension match
+            if rec_dim != tok_dim:
+                continue
+            for ev_val in ev_vals:
+                if abs(tok.value - ev_val) <= (half_ulp + 1e-6):
+                    return True
+
     return False
 
 
@@ -264,14 +425,35 @@ def verify_gate3_narrative(
                 violations.append(f"Gate3[{item_id}]: invalid evidence_ids {missing}.")
             cited_recs = [evidence_map[eid] for eid in eids if eid in evidence_map]
 
-        # 1. Numeric fidelity against cited evidence_ids
+        # 1. Numeric fidelity & dimensional / metric-category binding against cited evidence_ids
         if cited_recs:
-            for tok in extract_numeric_claims(text):
+            extracted_tokens = extract_numeric_claims(text)
+            for tok in extracted_tokens:
                 if not _token_matches_evidence(tok, cited_recs, clock_ghz=clock_ghz):
                     violations.append(
-                        f"Gate3[{item_id}]: ungrounded or mismatched numeric claim {tok.raw!r} "
+                        f"Gate3[{item_id}]: ungrounded, cross-dimension, or mismatched numeric claim {tok.raw!r} "
                         f"for cited evidence {list(eids)}."
                     )
+            cited_dims = {_unit_dim(rec.unit) for rec in cited_recs}
+            if not is_rec:
+                cat_key = action_or_cat.strip().lower()
+                allowed_dims = _CATEGORY_ALLOWED_DIMS.get(cat_key)
+                if allowed_dims is not None and not (cited_dims & allowed_dims):
+                    violations.append(
+                        f"Gate3[{item_id}]: claim category {action_or_cat!r} is incompatible with cited "
+                        f"evidence dimensions {sorted(cited_dims)} ({list(eids)})."
+                    )
+            if (
+                extracted_tokens
+                and _BANDWIDTH_TEXT_RE.search(text)
+                and "bandwidth" not in cited_dims
+                and not any(
+                    any(k in rec.metric_name.lower() for k in ("bw", "bandwidth")) for rec in cited_recs
+                )
+            ):
+                violations.append(
+                    f"Gate3[{item_id}]: bandwidth claim requires bandwidth evidence, got dimensions {sorted(cited_dims)}."
+                )
 
         # 2. Optimality wording guard (D6)
         if optimality_level != OptimalityLevel.EXACT_GLOBAL:

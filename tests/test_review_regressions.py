@@ -43,6 +43,7 @@ from perf_agent.ir.workload import (
 )
 from perf_agent.orchestrator.runner import run_perf_analysis
 from perf_agent.reporting.gate_verifier import verify_gate3_narrative
+from perf_agent.store.content_store import ContentAddressedStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -858,6 +859,317 @@ class TestReviewRegressions(unittest.TestCase):
                 coverage_tag=CoverageTag.EXTRAPOLATED,
             )
             self.assertFalse(res.passed, f"P2-R2-1 edge case {name!r} ({text!r}) was NOT blocked by Gate 3!")
+
+    # ------------------------------------------------------------------
+    # External Review F1 (P1): Gate 3 physical dimension & metric binding
+    # ------------------------------------------------------------------
+    def test_ext_f1_gate3_cross_dimension_and_metric_binding(self) -> None:
+        reg = EvidenceRegistry()
+        ev_cyc = reg.register(
+            namespace="op_q",
+            metric_name="total_cycles",
+            value=284160.0,
+            unit="cycles",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bw = reg.register(
+            namespace="op_q",
+            metric_name="ddr_avg_bw",
+            value=100.28,
+            unit="B/cycle",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        ev_bytes = reg.register(
+            namespace="op_q",
+            metric_name="l1_peak_bytes",
+            value=1048576.0,
+            unit="B",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+
+        # All 3 review counterexamples + additional cross-dimension/metric traps MUST be blocked
+        negatives = (
+            ("f1_bw_from_cycles", "DDR bandwidth is 284160 B/c.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_ms_from_cycles_unscaled", "Total latency is 284160 ms.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_us_from_cycles_unscaled", "Total latency is 284160us.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_bytes_from_cycles", "Memory footprint is 284160 B.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_pct_from_cycles", "MAC utilization is 284160%.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_bw_text_citing_cycles", "DDR bandwidth is 284,160 cycles.", ev_cyc.evidence_id, "diagnosis"),
+            ("f1_category_mismatch", "DDR bandwidth is 284,160 cycles.", ev_cyc.evidence_id, "bandwidth"),
+            ("f1_cycles_from_bw", "Total latency is 100.28 cycles.", ev_bw.evidence_id, "latency"),
+        )
+        for cid, text, eid, cat in negatives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,), category=cat),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+                clock_ghz=1.0,
+            )
+            self.assertFalse(res.passed, f"F1 negative sample {cid!r} ({text!r}) was NOT blocked by Gate 3!")
+
+        # Physically consistent same-dimension & clock-converted positive claims MUST pass (0% FP)
+        positives = (
+            ("ok_cycles", "Total latency is 284,160 cycles.", ev_cyc.evidence_id, "latency"),
+            ("ok_ms", "Total latency is 0.28416 ms.", ev_cyc.evidence_id, "latency"),
+            ("ok_us", "Total latency is 284.16 us.", ev_cyc.evidence_id, "latency"),
+            ("ok_ns", "Total latency is 284160 ns.", ev_cyc.evidence_id, "latency"),
+            ("ok_bw_bc", "Average DDR bandwidth is 100.28 B/c.", ev_bw.evidence_id, "bandwidth"),
+            ("ok_bw_gbs", "Average DDR bandwidth is 100.28 GB/s.", ev_bw.evidence_id, "bandwidth"),
+            ("ok_mib", "Buffer footprint is 1.00 MiB.", ev_bytes.evidence_id, "memory"),
+        )
+        for cid, text, eid, cat in positives:
+            payload = NarrativePayload(
+                diagnosis_claims=(DiagnosisClaim(claim_id=cid, text=text, evidence_ids=(eid,), category=cat),)
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+                clock_ghz=1.0,
+            )
+            self.assertTrue(res.passed, f"F1 positive sample {cid!r} falsely rejected: {res.violations}")
+
+    # ------------------------------------------------------------------
+    # External Review F2 (P1): W4A16_G128_SCALE auto-triggers TBD-W4A16-G128-BLOCK-QUANT
+    # ------------------------------------------------------------------
+    def test_ext_f2_w4a16_g128_scale_tbd_auto_trigger_and_modes(self) -> None:
+        wl = make_q_gate_proj_workload(
+            seq_len=128,
+            k_dim=2048,
+            n_dim=4096,
+            quant_format=QuantFormat.W4A16_G128_SCALE,
+        )
+        m_bcast = MappingIR(
+            mapping_id="m_w4a16_bcast",
+            operator_mappings=(
+                OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128, mdma_broadcast=True),
+            ),
+        )
+        # 1) official mode -> PARTIAL with TBD-W4A16-G128-BLOCK-QUANT + conditional [broadcast, unicast] interval
+        r_off = run_perf_analysis(workload=wl, hw=self.hw, mapping=m_bcast, run_mode=RunMode.OFFICIAL)
+        self.assertEqual(r_off.result.result_verdict, ResultVerdict.PARTIAL)
+        self.assertFalse(r_off.result.scenario_watermark)
+        self.assertTrue(
+            any(u.item_id == "TBD-W4A16-G128-BLOCK-QUANT" for u in r_off.result.unresolved_items)
+        )
+        self.assertIsNotNone(r_off.result.total_cycles_interval)
+        assert r_off.result.total_cycles_interval is not None
+        self.assertLess(r_off.result.total_cycles_interval.low, r_off.result.total_cycles_interval.high)
+
+        # 2) scenario mode WITHOUT override -> MUST stay PARTIAL (never silent COMPLETE)
+        r_scen_no_ov = run_perf_analysis(workload=wl, hw=self.hw, mapping=m_bcast, run_mode=RunMode.SCENARIO)
+        self.assertEqual(r_scen_no_ov.result.result_verdict, ResultVerdict.PARTIAL)
+        self.assertIsNotNone(r_scen_no_ov.result.total_cycles_interval)
+
+        # 3) scenario mode with restriction=False -> COMPLETE + SCENARIO_ASSUMED
+        r_scen_allow = run_perf_analysis(
+            workload=wl,
+            hw=self.hw,
+            mapping=m_bcast,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": False},
+        )
+        self.assertEqual(r_scen_allow.result.result_verdict, ResultVerdict.COMPLETE)
+        self.assertTrue(r_scen_allow.result.scenario_watermark)
+        self.assertIn("SCENARIO_ASSUMED", r_scen_allow.summary_md)
+        self.assertIsNone(r_scen_allow.result.total_cycles_interval)
+
+        # 4) scenario mode with restriction=True + mdma_broadcast=True -> Gate 4 INVALID
+        r_scen_forbid = run_perf_analysis(
+            workload=wl,
+            hw=self.hw,
+            mapping=m_bcast,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": True},
+        )
+        self.assertEqual(r_scen_forbid.result.result_verdict, ResultVerdict.INVALID)
+        self.assertTrue(
+            any(d.code == "BLOCK_QUANT_RESTRICTED_FEATURE" for d in r_scen_forbid.result.legality_diagnostics)
+        )
+
+        # 5) Unicast mapping (no contested broadcast/tiny/bwp features) -> official mode COMPLETE
+        m_unicast = MappingIR(
+            mapping_id="m_w4a16_unicast",
+            operator_mappings=(
+                OperatorMapping(
+                    op_id="op_q_gate_proj",
+                    l1_tile_n=1024,
+                    l0_tile_n=128,
+                    mdma_broadcast=False,
+                    tiny_mode_enabled=False,
+                    mdma_bwp_en=False,
+                ),
+            ),
+        )
+        r_off_unicast = run_perf_analysis(workload=wl, hw=self.hw, mapping=m_unicast, run_mode=RunMode.OFFICIAL)
+        self.assertEqual(r_off_unicast.result.result_verdict, ResultVerdict.COMPLETE)
+        self.assertIsNone(r_off_unicast.result.total_cycles_interval)
+
+        # 6) scenario mode with restriction=True + unicast mapping -> COMPLETE + SCENARIO_ASSUMED
+        r_scen_unicast = run_perf_analysis(
+            workload=wl,
+            hw=self.hw,
+            mapping=m_unicast,
+            run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": True},
+        )
+        self.assertEqual(r_scen_unicast.result.result_verdict, ResultVerdict.COMPLETE)
+        self.assertTrue(r_scen_unicast.result.scenario_watermark)
+
+    # ------------------------------------------------------------------
+    # External Review F3 (P1): Auto-detected TBD engines keep [low, high] interval without redundant flags
+    # ------------------------------------------------------------------
+    def test_ext_f3_auto_detected_tbd_engines_preserve_interval_without_flags(self) -> None:
+        base_wl = make_q_gate_proj_workload(seq_len=128, quant_format=QuantFormat.W4A16_RAW)
+        engine_cases = (
+            (EngineType.VAE, "silu", False, "TBD-VAE-SPEC", "vae_elem_per_cycle_per_slice", 64.0),
+            (EngineType.TRANS, "transpose", False, "TBD-TRANS-BW", "trans_l1_bw_bytes", 64.0),
+            (EngineType.RVV, "rvv_custom", False, "TBD-RVV-ABI", "rvv_fallback_cycles", 1024.0),
+            (EngineType.DVE, "linear", True, "TBD-DVE-SPEC", "dve_peak_macs_per_cycle", 544.0),
+        )
+        for engine, op_type, is_mac, expected_tbd, ov_key, ov_val in engine_cases:
+            op = OperatorNode(
+                op_id=f"op_{engine.value.lower()}",
+                op_type=op_type,
+                engine_hint=engine,
+                quant_format=QuantFormat.W4A16_RAW if is_mac else QuantFormat.W16A16,
+                is_mac_op=is_mac,
+                m_tokens=128,
+                k_dim=512,
+                n_dim=512,
+                vector_elements=0 if is_mac else 128 * 512,
+                act_bytes_per_elem=1.0 if engine == EngineType.VAE else 2.0,
+                out_bytes_per_elem=1.0 if engine == EngineType.VAE else 2.0,
+                param_count=(512 * 512) if is_mac else 0,
+                # Deliberately clear redundant flags; rely purely on engine_hint auto-detection
+                uses_tbd_engine=False,
+                tbd_item_ids=(),
+            )
+            wl = replace(
+                base_wl,
+                workload_id=f"wl_auto_tbd_{engine.value.lower()}",
+                config_hash=f"auto_tbd_{engine.value.lower()}",
+                expected_total_params=op.effective_param_count,
+                operators=(op,),
+                edges=(),
+            )
+            mp = MappingIR(
+                mapping_id=f"m_{engine.value.lower()}",
+                operator_mappings=(
+                    OperatorMapping(
+                        op_id=op.op_id,
+                        assigned_engine=engine,
+                        l1_tile_n=512,
+                        l0_tile_n=128,
+                    ),
+                ),
+            )
+            r_off = run_perf_analysis(workload=wl, hw=self.hw, mapping=mp, run_mode=RunMode.OFFICIAL)
+            self.assertEqual(
+                r_off.result.result_verdict,
+                ResultVerdict.PARTIAL,
+                f"Engine {engine.value} did not degrade to PARTIAL when uses_tbd_engine=False",
+            )
+            self.assertTrue(
+                any(u.item_id == expected_tbd for u in r_off.result.unresolved_items),
+                f"Engine {engine.value} missing {expected_tbd} in unresolved_items",
+            )
+            self.assertIsNotNone(
+                r_off.result.total_cycles_interval,
+                f"F3 regression: Engine {engine.value} returned PARTIAL with total_cycles_interval=None!",
+            )
+            assert r_off.result.total_cycles_interval is not None
+            self.assertLess(
+                r_off.result.total_cycles_interval.low,
+                r_off.result.total_cycles_interval.high,
+                f"Engine {engine.value} interval must be non-degenerate",
+            )
+
+            r_scen = run_perf_analysis(
+                workload=wl,
+                hw=self.hw,
+                mapping=mp,
+                run_mode=RunMode.SCENARIO,
+                assumption_overrides={ov_key: ov_val},
+            )
+            self.assertEqual(r_scen.result.result_verdict, ResultVerdict.COMPLETE)
+            self.assertTrue(r_scen.result.scenario_watermark)
+            self.assertIsNone(r_scen.result.total_cycles_interval)
+
+    # ------------------------------------------------------------------
+    # External Review F4 (P2): Cache key & run_id capture effective hardware assumptions
+    # ------------------------------------------------------------------
+    def test_ext_f4_cache_key_and_run_id_reflect_effective_hw_assumptions(self) -> None:
+        wl = make_q_gate_proj_workload(seq_len=128, quant_format=QuantFormat.W4A16_RAW)
+        mp = MappingIR(
+            mapping_id="m_f4",
+            operator_mappings=(OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),),
+        )
+        hw_85 = self.hw
+        hw_75 = replace(
+            self.hw,
+            tier_b_assumptions=replace(self.hw.tier_b_assumptions, eta_l1_default=0.75),
+        )
+        hw_85_other_path = replace(self.hw, hw_cfg_source_path="/nonexistent/different/local/path")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ContentAddressedStore(Path(tmp) / "store")
+            k85 = store.compute_cache_key(
+                workload=wl, hw=hw_85, mapping=mp, run_mode="official", assumption_overrides={}
+            )
+            k75 = store.compute_cache_key(
+                workload=wl, hw=hw_75, mapping=mp, run_mode="official", assumption_overrides={}
+            )
+            k85_path = store.compute_cache_key(
+                workload=wl, hw=hw_85_other_path, mapping=mp, run_mode="official", assumption_overrides={}
+            )
+            self.assertNotEqual(k85, k75, "Modifying eta_l1_default (0.85 -> 0.75) MUST change cache_key!")
+            self.assertEqual(k85, k85_path, "Non-semantic local hw_cfg_source_path must NOT change cache_key!")
+
+            r1 = run_perf_analysis(workload=wl, hw=hw_85, mapping=mp, store_root=Path(tmp) / "store")
+            r2 = run_perf_analysis(workload=wl, hw=hw_75, mapping=mp, store_root=Path(tmp) / "store")
+            r3 = run_perf_analysis(workload=wl, hw=hw_85_other_path, mapping=mp, store_root=Path(tmp) / "store")
+
+            assert r1.bundle is not None and r2.bundle is not None and r3.bundle is not None
+            self.assertNotEqual(r1.result.run_id, r2.result.run_id)
+            self.assertNotEqual(r1.bundle.run_dir, r2.bundle.run_dir)
+            self.assertFalse(r2.bundle.cache_hit)
+            # Same effective hardware under different source path hits cache & matches run_id
+            self.assertEqual(r1.result.run_id, r3.result.run_id)
+            self.assertTrue(r3.bundle.cache_hit)
+
+    # ------------------------------------------------------------------
+    # External Review F5 (P2): Live hw_cfg discovery safely handles PermissionError
+    # ------------------------------------------------------------------
+    def test_ext_f5_discover_live_hw_cfg_handles_permission_error(self) -> None:
+        import test_e2e_cli_and_reproducibility as e2e_mod
+        import test_hw_cfg_adapter as hw_mod
+
+        fake_parent = Path("/tmp/fake_unreadable_parent_f5")
+        with mock.patch.dict("os.environ", {"PERF_AGENT_HW_CFG_DIR": ""}, clear=False):
+            with mock.patch.object(Path, "is_dir", side_effect=PermissionError("Permission denied")):
+                self.assertIsNone(hw_mod._discover_live_hw_cfg(search_parent=fake_parent))
+                self.assertIsNone(e2e_mod._discover_live_hw_cfg(search_parent=fake_parent))
+
+            with (
+                mock.patch.object(Path, "is_dir", return_value=True),
+                mock.patch.object(Path, "exists", return_value=False),
+                mock.patch.object(Path, "iterdir", side_effect=PermissionError("Permission denied")),
+            ):
+                self.assertIsNone(hw_mod._discover_live_hw_cfg(search_parent=fake_parent))
+                self.assertIsNone(e2e_mod._discover_live_hw_cfg(search_parent=fake_parent))
 
 
 if __name__ == "__main__":

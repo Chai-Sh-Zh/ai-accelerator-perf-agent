@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from perf_agent.engine.legality import compute_op_buffer_footprint
 from perf_agent.engine.lower_bounds import (
@@ -32,6 +32,10 @@ from perf_agent.ir.result_evidence import (
     LowerBoundBreakdown,
     OperatorResult,
     ThreeLevelTrafficLedger,
+)
+from perf_agent.ir.tbd import (
+    TBD_ITEM_TO_OVERRIDE_KEY,
+    resolve_operator_tbd_item_ids,
 )
 from perf_agent.ir.workload import OperatorNode, WorkloadIR
 
@@ -338,6 +342,31 @@ def _solve_linear_v6_compat(
     return op_res, res_work, wf_parts
 
 
+def _effective_unresolved_tbds(
+    op: OperatorNode,
+    om: OperatorMapping,
+    run_mode: RunMode,
+    assumption_overrides: dict[str, object],
+    active_tbd_item_ids: frozenset[str] | None,
+) -> frozenset[str]:
+    """Single source of truth for per-operator unresolved TBD items driving interval solving."""
+    op_tbds = frozenset(resolve_operator_tbd_item_ids(op, om))
+    if active_tbd_item_ids is not None:
+        return op_tbds & active_tbd_item_ids
+    unresolved: set[str] = set()
+    for tid in op_tbds:
+        ov_key = TBD_ITEM_TO_OVERRIDE_KEY.get(tid)
+        if (
+            run_mode == RunMode.SCENARIO
+            and ov_key is not None
+            and ov_key in assumption_overrides
+            and assumption_overrides[ov_key] is not None
+        ):
+            continue
+        unresolved.add(tid)
+    return frozenset(unresolved)
+
+
 def _solve_linear_physics_strict(
     op: OperatorNode,
     om: OperatorMapping,
@@ -351,18 +380,32 @@ def _solve_linear_physics_strict(
     output_residency: ResidencyState = ResidencyState.MATERIALIZED_DDR,
     is_external_input: bool = True,
     is_external_output: bool = True,
+    op_unresolved_tbds: frozenset[str] | None = None,
     _mac_core_override: float | None = None,
+    _suppress_interval: bool = False,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """First-principles physics-strict nested L1/L0 3-stage pipeline solver (Section 4.3)."""
     cfg = hw.configured_spec
     slices = cfg.num_slices
     overrides = assumption_overrides or {}
-    is_dve = op.engine_hint == EngineType.DVE or ("TBD-DVE-SPEC" in op.tbd_item_ids)
+    resolved_tbds = (
+        op_unresolved_tbds
+        if op_unresolved_tbds is not None
+        else _effective_unresolved_tbds(op, om, run_mode, overrides, None)
+    )
+    all_op_tbds = resolve_operator_tbd_item_ids(op, om)
+    is_dve = op.engine_hint == EngineType.DVE or ("TBD-DVE-SPEC" in all_op_tbds)
     dve_overridden = (
         is_dve
         and run_mode == RunMode.SCENARIO
         and "dve_peak_macs_per_cycle" in overrides
         and overrides["dve_peak_macs_per_cycle"] is not None
+    )
+    bq_overridden = (
+        "TBD-W4A16-G128-BLOCK-QUANT" in all_op_tbds
+        and run_mode == RunMode.SCENARIO
+        and "w4a16_g128_block_quant_restriction" in overrides
+        and overrides["w4a16_g128_block_quant_restriction"] is not None
     )
 
     mac_core_tae = float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format))
@@ -486,8 +529,9 @@ def _solve_linear_physics_strict(
             t_pro_ddr = pro_ddr_res.t_ddr_bus_cycles
             t_pro_ddr_nolat = pro_ddr_bytes / ddr_bw_eff if pro_ddr_bytes > 0 else 0.0
 
+            l1_wgt_fanout = 1 if om.mdma_broadcast else slices
             t_act_l0 = per_slice_act_bytes / mdma_bw_per_slice
-            t_wgt00_l0 = wgt00_l0_bytes / mdma_bw_per_slice
+            t_wgt00_l0 = (wgt00_l0_bytes * l1_wgt_fanout) / mdma_bw_per_slice
             t_pro_l1_l0 = max(t_act_l0, t_wgt00_l0) if om.overlap_pro_act_wgt else t_act_l0 + t_wgt00_l0
 
             total_t_pro += t_pro_ddr + t_pro_l1_l0
@@ -497,7 +541,7 @@ def _solve_linear_physics_strict(
             total_l1_wr_act += pro_act_ddr
             total_l1_wr_wgt += wgt0_ddr_bytes
             total_l1_rd_act += act_bytes_pass
-            total_l1_rd_wgt += wgt00_l0_bytes
+            total_l1_rd_wgt += wgt00_l0_bytes * l1_wgt_fanout
             total_l0_mdma_act += per_slice_act_bytes
             total_l0_mdma_wgt += wgt00_l0_bytes
 
@@ -518,7 +562,7 @@ def _solve_linear_physics_strict(
                     if not is_last_global:
                         next_n0 = l0_widths[j + 1] if j + 1 < l0_tiles else min(l1_widths[i + 1], n0_cfg)
                         wgt_next_bytes = float(k_cur * next_n0) * b_w
-                        t_mdma_sub = wgt_next_bytes / mdma_bw_per_slice
+                        t_mdma_sub = (wgt_next_bytes * l1_wgt_fanout) / mdma_bw_per_slice
                         b_mdma_rd_tile += wgt_next_bytes
                         total_l0_mdma_wgt += wgt_next_bytes
                     else:
@@ -555,13 +599,14 @@ def _solve_linear_physics_strict(
                     else 0.0
                 )
                 b_tile_ddr = b_ddr_rd_next + b_ddr_wr_prev
-                b_tile_l1 = b_ddr_rd_next + b_mdma_rd_tile + b_odma_wr_tile + b_ddr_wr_prev
+                b_mdma_l1_rd_tile = b_mdma_rd_tile * l1_wgt_fanout
+                b_tile_l1 = b_ddr_rd_next + b_mdma_l1_rd_tile + b_odma_wr_tile + b_ddr_wr_prev
 
                 total_ddr_rd += b_ddr_rd_next
                 total_ddr_wr += b_ddr_wr_prev
                 total_l1_wr_wgt += b_ddr_rd_next
                 total_l1_wr_out += b_odma_wr_tile
-                total_l1_rd_wgt += b_mdma_rd_tile
+                total_l1_rd_wgt += b_mdma_l1_rd_tile
                 total_l1_rd_out += b_ddr_wr_prev
 
                 # Steady prefetch is streaming -> dependent_cold_fetch = False unless indirect deref
@@ -762,29 +807,63 @@ def _solve_linear_physics_strict(
         },
     )
 
-    # DVE TBD-DVE-SPEC interval bound ([512, 576] MAC/cycle) when not scenario-overridden
+    # Unresolved TBD interval bounds (driven exclusively by Planning/SSOT resolved_tbds)
     t_interval: IntervalBound | None = None
-    if is_dve and not dve_overridden and _mac_core_override is None:
-        opt_res, _, _ = _solve_linear_physics_strict(
-            op,
-            om,
-            hw,
-            mapping,
-            EvidenceRegistry(),
-            run_mode=run_mode,
-            assumption_overrides=assumption_overrides,
-            input_residency=input_residency,
-            output_residency=output_residency,
-            is_external_input=is_external_input,
-            is_external_output=is_external_output,
-            _mac_core_override=576.0,
-        )
+    dve_unresolved = "TBD-DVE-SPEC" in resolved_tbds
+    bq_unresolved = "TBD-W4A16-G128-BLOCK-QUANT" in resolved_tbds
+    if (dve_unresolved or bq_unresolved) and not _suppress_interval and _mac_core_override is None:
+        candidate_totals = [t_total]
+        interval_params: list[str] = []
+        if dve_unresolved:
+            interval_params.append("dve_peak_macs_per_cycle")
+            opt_res, _, _ = _solve_linear_physics_strict(
+                op,
+                om,
+                hw,
+                mapping,
+                EvidenceRegistry(),
+                run_mode=run_mode,
+                assumption_overrides=assumption_overrides,
+                input_residency=input_residency,
+                output_residency=output_residency,
+                is_external_input=is_external_input,
+                is_external_output=is_external_output,
+                op_unresolved_tbds=resolved_tbds,
+                _mac_core_override=576.0,
+                _suppress_interval=True,
+            )
+            candidate_totals.append(opt_res.t_total)
+        if bq_unresolved:
+            interval_params.append("w4a16_g128_block_quant_restriction")
+            # Compare unrestricted (broadcast enabled) vs restricted (unicast L1->L0 fallback)
+            alt_om = replace(
+                om,
+                mdma_broadcast=False,
+                tiny_mode_enabled=False,
+                mdma_bwp_en=False,
+            )
+            restricted_res, _, _ = _solve_linear_physics_strict(
+                op,
+                alt_om,
+                hw,
+                mapping,
+                EvidenceRegistry(),
+                run_mode=run_mode,
+                assumption_overrides=assumption_overrides,
+                input_residency=input_residency,
+                output_residency=output_residency,
+                is_external_input=is_external_input,
+                is_external_output=is_external_output,
+                op_unresolved_tbds=resolved_tbds,
+                _suppress_interval=True,
+            )
+            candidate_totals.append(restricted_res.t_total)
         t_interval = IntervalBound(
-            low=min(opt_res.t_total, t_total),
-            high=max(opt_res.t_total, t_total),
+            low=min(candidate_totals),
+            high=max(candidate_totals),
             nominal=t_total,
             unit="cycles",
-            parameter="dve_peak_macs_per_cycle",
+            parameter=",".join(interval_params),
         )
 
     cov = (
@@ -797,7 +876,7 @@ def _solve_linear_physics_strict(
     ev_type_tot = (
         EvidenceType.TBD
         if t_interval is not None
-        else (EvidenceType.ASSUMED if dve_overridden else EvidenceType.ANALYTICAL_DERIVATION)
+        else (EvidenceType.ASSUMED if (dve_overridden or bq_overridden) else EvidenceType.ANALYTICAL_DERIVATION)
     )
     ev_tot = registry.register(
         namespace=op.op_id,
@@ -921,6 +1000,7 @@ def _solve_non_mac_op(
     output_residency: ResidencyState,
     is_external_input: bool = True,
     is_external_output: bool = True,
+    op_unresolved_tbds: frozenset[str] | None = None,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
@@ -932,7 +1012,20 @@ def _solve_non_mac_op(
     ddr_wr = out_bytes if output_residency == ResidencyState.MATERIALIZED_DDR else 0.0
     ddr_tot = ddr_rd + ddr_wr
 
+    resolved_tbds = (
+        op_unresolved_tbds
+        if op_unresolved_tbds is not None
+        else _effective_unresolved_tbds(op, om, run_mode, assumption_overrides, None)
+    )
+
+    t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
+    t_l1 = (in_bytes + out_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+
     t_interval: IntervalBound | None = None
+    interval_param: str | None = None
+    t_low_comp: float | None = None
+    t_high_comp: float | None = None
+
     if op.engine_hint == EngineType.VAE:
         slices = cfg.num_slices
         # Nonlinear transcendental ops (silu/sigmoid/rmsnorm/rope) take ~4 vector instructions per element
@@ -946,17 +1039,11 @@ def _solve_non_mac_op(
             rate = float(assumption_overrides["vae_elem_per_cycle_per_slice"]) * slices  # type: ignore[arg-type]
             t_comp = vec_ops / rate
         else:
-            t_low = vec_ops / (64.0 * slices)
-            t_high = vec_ops / (32.0 * slices)
-            t_comp = t_high
-            if op.uses_tbd_engine:
-                t_interval = IntervalBound(
-                    low=max(t_low, ddr_tot / hw.active_ddr_bw_eff),
-                    high=max(t_high, ddr_tot / hw.active_ddr_bw_eff),
-                    nominal=max(t_comp, ddr_tot / hw.active_ddr_bw_eff),
-                    unit="cycles",
-                    parameter="vae_elem_per_cycle_per_slice",
-                )
+            t_low_comp = vec_ops / (64.0 * slices)
+            t_high_comp = vec_ops / (32.0 * slices)
+            t_comp = t_high_comp
+            if "TBD-VAE-SPEC" in resolved_tbds:
+                interval_param = "vae_elem_per_cycle_per_slice"
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 64.0 * slices
     elif op.engine_hint == EngineType.TRANS:
@@ -968,13 +1055,11 @@ def _solve_non_mac_op(
             bw = float(assumption_overrides["trans_l1_bw_bytes"])  # type: ignore[arg-type]
             t_comp = (in_bytes + out_bytes) / bw
         else:
-            t_low = (in_bytes + out_bytes) / 128.0
-            t_high = (in_bytes + out_bytes) / 32.0
-            t_comp = t_high
-            if op.uses_tbd_engine:
-                t_interval = IntervalBound(
-                    low=t_low, high=t_high, nominal=t_comp, unit="cycles", parameter="trans_l1_bw_bytes"
-                )
+            t_low_comp = (in_bytes + out_bytes) / 128.0
+            t_high_comp = (in_bytes + out_bytes) / 32.0
+            t_comp = t_high_comp
+            if "TBD-TRANS-BW" in resolved_tbds:
+                interval_param = "trans_l1_bw_bytes"
         bottleneck = BottleneckLabel.DISPATCH_LAYOUT_OVERHEAD
         peak_rate = 128.0
     else:
@@ -986,24 +1071,27 @@ def _solve_non_mac_op(
         ):
             t_comp = float(assumption_overrides["rvv_fallback_cycles"])  # type: ignore[arg-type]
         else:
-            t_low, t_high = 256.0, 4096.0
-            t_comp = t_high
-            if op.uses_tbd_engine:
-                t_interval = IntervalBound(
-                    low=t_low, high=t_high, nominal=t_comp, unit="cycles", parameter="rvv_fallback_cycles"
-                )
+            t_low_comp, t_high_comp = 256.0, 4096.0
+            t_comp = t_high_comp
+            if "TBD-RVV-ABI" in resolved_tbds:
+                interval_param = "rvv_fallback_cycles"
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 1.0
 
-    t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + out_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
-    t_total = max(t_comp, t_ddr, t_l1)
     t_overlap_lb = max(
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
         (in_bytes + out_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
-    t_total = max(t_total, t_overlap_lb)
+    t_total = max(t_comp, t_ddr, t_l1, t_overlap_lb)
+    if interval_param is not None and t_low_comp is not None and t_high_comp is not None:
+        t_interval = IntervalBound(
+            low=max(t_low_comp, t_ddr, t_l1, t_overlap_lb),
+            high=max(t_high_comp, t_ddr, t_l1, t_overlap_lb),
+            nominal=t_total,
+            unit="cycles",
+            parameter=interval_param,
+        )
 
     dual_util = DualMacUtilization(
         is_mac_op=False,
@@ -1110,6 +1198,7 @@ def solve_workload(
     run_mode: RunMode,
     assumption_overrides: dict[str, object],
     registry: EvidenceRegistry,
+    active_tbd_item_ids: frozenset[str] | None = None,
 ) -> SubgraphSolveOutput:
     """Solve all operators in a WorkloadIR and assemble aggregate metrics, lower bounds, and waterfall components."""
     in_edge_map = {e.dst_op: e.residency_state for e in workload.edges}
@@ -1136,6 +1225,9 @@ def solve_workload(
         out_res = out_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
         is_ext_in = op.op_id not in dst_ops
         is_ext_out = op.op_id not in src_ops
+        op_unresolved_tbds = _effective_unresolved_tbds(
+            op, om, run_mode, assumption_overrides, active_tbd_item_ids
+        )
 
         if op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
             res, work, wf = _solve_linear_v6_compat(
@@ -1159,6 +1251,7 @@ def solve_workload(
                 output_residency=out_res,
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
+                op_unresolved_tbds=op_unresolved_tbds,
             )
         else:
             res, work, wf = _solve_non_mac_op(
@@ -1172,6 +1265,7 @@ def solve_workload(
                 output_residency=out_res,
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
+                op_unresolved_tbds=op_unresolved_tbds,
             )
 
         op_results.append(res)

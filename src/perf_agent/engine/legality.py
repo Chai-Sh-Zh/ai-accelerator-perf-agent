@@ -9,6 +9,8 @@ from perf_agent.ir.base import (
     ConstraintDiagnostic,
     EngineType,
     MemorySpace,
+    QuantFormat,
+    RunMode,
 )
 from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.mapping import MappingIR, OperatorMapping
@@ -142,10 +144,17 @@ class LegalityChecker:
         workload: WorkloadIR,
         hw: HardwarePerformanceIR,
         mapping: MappingIR,
+        *,
+        run_mode: RunMode = RunMode.OFFICIAL,
+        assumption_overrides: dict[str, object] | None = None,
     ) -> LegalityResult:
         cfg = hw.configured_spec
         diags: list[ConstraintDiagnostic] = []
         total_ddr_bytes = workload.extra_ddr_footprint_bytes
+        enforce_w4a16_g128_block_quant = (
+            run_mode == RunMode.SCENARIO
+            and (assumption_overrides or {}).get("w4a16_g128_block_quant_restriction") is True
+        )
 
         for op in workload.operators:
             om = mapping.mapping_for(op.op_id)
@@ -391,7 +400,10 @@ class LegalityChecker:
                         op_id=op.op_id,
                     )
                 )
-            if op.quant_format.is_hw_block_quant and (
+            treat_as_block_quant = op.quant_format.is_hw_block_quant or (
+                op.quant_format == QuantFormat.W4A16_G128_SCALE and enforce_w4a16_g128_block_quant
+            )
+            if treat_as_block_quant and (
                 om.tiny_mode_enabled or om.mdma_bwp_en or om.mdma_broadcast
             ):
                 diags.append(
@@ -399,7 +411,7 @@ class LegalityChecker:
                         code="BLOCK_QUANT_RESTRICTED_FEATURE",
                         subsystem="Quantization",
                         message=(
-                            f"Hardware native block quantization ({op.quant_format.value}) forbids "
+                            f"Block quantization restriction active for {op.quant_format.value}: forbids "
                             "tinyC/K/PQ and MDMA BWP/broadcast."
                         ),
                         observed=f"tiny={om.tiny_mode_enabled},bwp={om.mdma_bwp_en},bcast={om.mdma_broadcast}",

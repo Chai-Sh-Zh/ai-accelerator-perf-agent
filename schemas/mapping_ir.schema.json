@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-accelerator-perf-agent.local/schemas/mapping_ir.schema.json",
+  "title": "MappingIR",
+  "description": "Mapping and Tiling IR schema (Section 4.3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mapping_id",
+    "solver_mode",
+    "optimality_level",
+    "search_space_size",
+    "evaluated_candidates",
+    "enable_auto_retile",
+    "ideal_overhead_ref",
+    "mdma_bw_override",
+    "enable_ddr_latency",
+    "enable_l1_efficiency",
+    "enable_descriptor_overhead",
+    "enable_op_startup_teardown",
+    "operator_mappings",
+    "fusion_mask_7bit"
+  ],
+  "properties": {
+    "mapping_id": { "type": "string", "minLength": 1 },
+    "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
+    "optimality_level": {
+      "type": "string",
+      "enum": ["EXACT_GLOBAL", "EXACT_WITHIN_SUBSPACE", "HEURISTIC_BEST_FOUND", "SINGLE_POLICY"]
+    },
+    "search_space_size": { "type": "integer", "minimum": 1 },
+    "evaluated_candidates": { "type": "integer", "minimum": 0 },
+    "enable_auto_retile": { "type": "boolean" },
+    "ideal_overhead_ref": { "type": "boolean" },
+    "mdma_bw_override": { "type": ["number", "null"], "minimum": 0 },
+    "enable_ddr_latency": { "type": "boolean" },
+    "enable_l1_efficiency": { "type": "boolean" },
+    "enable_descriptor_overhead": { "type": "boolean" },
+    "enable_op_startup_teardown": { "type": "boolean" },
+    "operator_mappings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/OperatorMapping" }
+    },
+    "fusion_mask_7bit": {
+      "type": "array",
+      "items": { "type": "boolean" }
+    }
+  },
+  "$defs": {
+    "EngineType": {
+      "type": "string",
+      "enum": [
+        "TAE", "VAE", "DVE",
+        "LDMA0", "LDMA1",
+        "MDMA0", "MDMA1", "MDMA2", "MDMA3",
+        "TRANS", "HSU", "ESU", "RVV"
+      ]
+    },
+    "MemorySpace": {
+      "type": "string",
+      "enum": ["DDR", "L1", "L0", "SCALE_SRAM", "ONLINE_FIFO"]
+    },
+    "MemoryAccessDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "memory_space", "direction", "tensor_role", "broadcast", "bwp_en", "fanout"],
+      "properties": {
+        "engine": { "$ref": "#/$defs/EngineType" },
+        "memory_space": { "$ref": "#/$defs/MemorySpace" },
+        "direction": { "type": "string", "enum": ["read", "write", "rw"] },
+        "tensor_role": { "type": "string", "minLength": 1 },
+        "broadcast": { "type": "boolean" },
+        "bwp_en": { "type": "boolean" },
+        "fanout": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "OnlineFifoFusionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "upstream_engines", "microblock_bytes", "multi_pass_row_bytes"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "upstream_engines": { "type": "array", "items": { "$ref": "#/$defs/EngineType" } },
+        "microblock_bytes": { "type": "integer", "minimum": 0 },
+        "multi_pass_row_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SchedulingConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hsu_broadcast_mask", "esu_counters_used", "concurrent_g2_tae_and_dve", "same_core_slice_ops"],
+      "properties": {
+        "hsu_broadcast_mask": { "type": ["integer", "null"], "minimum": 0 },
+        "esu_counters_used": { "type": "integer", "minimum": 0 },
+        "concurrent_g2_tae_and_dve": { "type": "boolean" },
+        "same_core_slice_ops": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "OperatorMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op_id", "assigned_engine", "l1_tile_n", "l0_tile_n",
+        "s_tile", "k_tile", "scale_in_l1",
+        "l0_alloc_offset_bytes", "l0_alloc_size_bytes",
+        "mdma_engine", "mdma_broadcast", "mdma_bwp_en", "tiny_mode_enabled",
+        "ddr_req_bytes", "ddr_n_outstanding", "overlap_pro_act_wgt",
+        "online_fifo_fusion", "scheduling", "explicit_accesses"
+      ],
+      "properties": {
+        "op_id": { "type": "string", "minLength": 1 },
+        "assigned_engine": { "$ref": "#/$defs/EngineType" },
+        "l1_tile_n": { "type": "integer" },
+        "l0_tile_n": { "type": "integer" },
+        "s_tile": { "type": ["integer", "null"] },
+        "k_tile": { "type": ["integer", "null"] },
+        "scale_in_l1": { "type": "boolean" },
+        "l0_alloc_offset_bytes": { "type": "integer" },
+        "l0_alloc_size_bytes": { "type": "integer" },
+        "mdma_engine": { "$ref": "#/$defs/EngineType" },
+        "mdma_broadcast": { "type": "boolean" },
+        "mdma_bwp_en": { "type": "boolean" },
+        "tiny_mode_enabled": { "type": "boolean" },
+        "ddr_req_bytes": { "type": ["integer", "null"] },
+        "ddr_n_outstanding": { "type": ["integer", "null"] },
+        "overlap_pro_act_wgt": { "type": "boolean" },
+        "online_fifo_fusion": { "$ref": "#/$defs/OnlineFifoFusionConfig" },
+        "scheduling": { "$ref": "#/$defs/SchedulingConfig" },
+        "explicit_accesses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MemoryAccessDescriptor" }
+        }
+      }
+    }
+  }
+}
