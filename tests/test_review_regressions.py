@@ -79,7 +79,7 @@ class TestReviewRegressions(unittest.TestCase):
             solver_mode=SolverMode.PHYSICS_STRICT,
             enable_auto_retile=True,
             operator_mappings=(
-                OperatorMapping(op_id="op_01_q_proj", l1_tile_n=1024, l0_tile_n=128),
+                OperatorMapping(op_id="op_01_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),
                 OperatorMapping(op_id="op_02_o_proj", l1_tile_n=512, l0_tile_n=64, s_tile=64),
                 OperatorMapping(op_id="op_03_silu_vae", l1_tile_n=512, l0_tile_n=64, s_tile=64),
             ),
@@ -394,7 +394,7 @@ class TestReviewRegressions(unittest.TestCase):
             mapping_id="two_op_inv",
             solver_mode=SolverMode.PHYSICS_STRICT,
             operator_mappings=(
-                OperatorMapping(op_id="op_01_q_proj", l1_tile_n=1024, l0_tile_n=128),
+                OperatorMapping(op_id="op_01_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),
                 OperatorMapping(op_id="op_02_o_proj", l1_tile_n=512, l0_tile_n=64, s_tile=64),
             ),
         )
@@ -493,7 +493,7 @@ class TestReviewRegressions(unittest.TestCase):
             mapping_id="m_vae",
             solver_mode=SolverMode.PHYSICS_STRICT,
             operator_mappings=(
-                OperatorMapping(op_id="op_01_q_proj", l1_tile_n=1024, l0_tile_n=128),
+                OperatorMapping(op_id="op_01_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),
                 OperatorMapping(op_id="op_02_o_proj", l1_tile_n=512, l0_tile_n=64, s_tile=64),
                 OperatorMapping(op_id="op_03_silu_vae", l1_tile_n=512, l0_tile_n=64, s_tile=64),
             ),
@@ -771,6 +771,93 @@ class TestReviewRegressions(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for pat in forbidden:
                 self.assertNotIn(pat, text, f"Forbidden pattern {pat!r} found in {path}")
+
+    # ------------------------------------------------------------------
+    # P1-R2-1: FSM is_terminal & Planning/Executing/Validating exception guards
+    # ------------------------------------------------------------------
+    def test_p1_r2_1_exception_guards_planning_and_execution_gracefully_terminate_failed(self) -> None:
+        from perf_agent.orchestrator.state_machine import BoundedOrchestratorFSM
+
+        fsm = BoundedOrchestratorFSM()
+        self.assertFalse(fsm.is_terminal)
+        fsm.fail("synthetic failure")
+        self.assertTrue(fsm.is_terminal)
+
+        m = MappingIR(
+            mapping_id="m_exc_guard",
+            solver_mode=SolverMode.PHYSICS_STRICT,
+            operator_mappings=(OperatorMapping(op_id="op_q_gate_proj", l1_tile_n=1024, l0_tile_n=128),),
+        )
+
+        # 1. Planning / HITL exception -> gracefully returns ResultVerdict.FAILED (no AttributeError!)
+        def _boom_hitl(_missing: tuple[str, ...]) -> tuple[None, None]:
+            raise RuntimeError("boom in HITL")
+
+        r_plan_fail = run_perf_analysis(
+            workload=None,
+            hw=self.hw,
+            mapping=m,
+            run_mode=RunMode.OFFICIAL,
+            hitl_input_callback=_boom_hitl,
+        )
+        self.assertEqual(r_plan_fail.result.result_verdict, ResultVerdict.FAILED)
+        self.assertEqual(r_plan_fail.result.state_trace[-1].to_state, StateName.TERMINATED)
+        self.assertTrue(any("boom in HITL" in msg for msg in r_plan_fail.result.missing_inputs_checklist))
+
+        # 2. Executing / Validating exception -> also gracefully terminates with ResultVerdict.FAILED
+        wl = make_q_gate_proj_workload(seq_len=64)
+
+        def _boom_narrative(_attempt: int, _reg: EvidenceRegistry) -> NarrativePayload:
+            raise RuntimeError("boom in Validating")
+
+        r_exec_fail = run_perf_analysis(
+            workload=wl,
+            hw=self.hw,
+            mapping=m,
+            run_mode=RunMode.OFFICIAL,
+            narrative_provider=_boom_narrative,
+        )
+        self.assertEqual(r_exec_fail.result.result_verdict, ResultVerdict.FAILED)
+        self.assertEqual(r_exec_fail.result.state_trace[-1].to_state, StateName.TERMINATED)
+        self.assertTrue(any("boom in Validating" in msg for msg in r_exec_fail.result.missing_inputs_checklist))
+
+    # ------------------------------------------------------------------
+    # P2-R2-1: Gate 3 tight unit suffixes (us/B/ns/tok/s/unknown) & Unicode minus
+    # ------------------------------------------------------------------
+    def test_p2_r2_1_gate3_tight_unknown_suffixes_and_unicode_minus_blocked(self) -> None:
+        reg = EvidenceRegistry()
+        ev_tot = reg.register(
+            namespace="op_q",
+            metric_name="total_cycles",
+            value=284160.0,
+            unit="cycles",
+            evidence_type=EvidenceType.ANALYTICAL_DERIVATION,
+            source="tile_pipeline",
+        )
+        edge_texts = (
+            ("tight_us", "Latency is 999999us total."),
+            ("tight_B", "Traffic is 999999B total."),
+            ("tight_ns", "Latency is 500ns."),
+            ("tight_tok_s", "Throughput is 1234tok/s."),
+            ("tight_unknown_suffix", "Latency is 999999foo."),
+            ("unicode_minus_u2212", "Latency is \u2212284,160 cycles."),
+            ("fullwidth_minus_uff0d", "Latency is \uff0d284,160 cycles."),
+        )
+        for name, text in edge_texts:
+            payload = NarrativePayload(
+                diagnosis_claims=(
+                    DiagnosisClaim(claim_id=name, text=text, evidence_ids=(ev_tot.evidence_id,)),
+                )
+            )
+            res = verify_gate3_narrative(
+                narrative=payload,
+                evidence_map=reg.records,
+                optimality_level=OptimalityLevel.SINGLE_POLICY,
+                run_mode=RunMode.OFFICIAL,
+                scenario_watermark=False,
+                coverage_tag=CoverageTag.EXTRAPOLATED,
+            )
+            self.assertFalse(res.passed, f"P2-R2-1 edge case {name!r} ({text!r}) was NOT blocked by Gate 3!")
 
 
 if __name__ == "__main__":

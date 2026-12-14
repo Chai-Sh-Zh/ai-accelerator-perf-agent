@@ -44,6 +44,10 @@ class BoundedOrchestratorFSM:
     def can_revise(self) -> bool:
         return self.revision < self.max_revisions
 
+    @property
+    def is_terminal(self) -> bool:
+        return self.state == StateName.TERMINATED
+
     def transition(self, target: StateName, reason: str, *, verdict: ResultVerdict | None = None) -> None:
         if target not in _ALLOWED_TRANSITIONS[self.state]:
             raise IllegalStateTransitionError(

@@ -167,6 +167,24 @@ def run_perf_analysis(
         )
         return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
 
+    def _handle_unexpected_failure(exc: Exception, stage: str) -> PipelineRunOutput:
+        if not fsm.is_terminal:
+            fsm.fail(f"Internal error during {stage}: {type(exc).__name__}: {exc}")
+        res = _empty_result_for_early_exit(
+            run_id=run_id,
+            verdict=ResultVerdict.FAILED,
+            run_mode=run_mode,
+            solver_mode=cur_mapping.solver_mode,
+            scenario_watermark=(run_mode == RunMode.SCENARIO),
+            optimality_level=cur_mapping.optimality_level,
+            legality_diagnostics=(),
+            missing_inputs=(f"Internal failure ({stage}): {type(exc).__name__}: {exc}",),
+            assumption_overrides=overrides,
+            gate_results=(),
+            state_trace=fsm.trace,
+        )
+        return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
+
     try:
         # 1. Created -> Planning (+ WaitingForInput loop if Tier C blocker hit)
         fsm.transition(StateName.PLANNING, "Begin planning and 3-tier missing-parameter analysis")
@@ -251,25 +269,42 @@ def run_perf_analysis(
                     analysis_html=analysis_html,
                 )
     except Exception as exc:
-        if not fsm.is_terminal:
-            fsm.fail(f"Internal error during Planning: {type(exc).__name__}: {exc}")
-        res = _empty_result_for_early_exit(
-            run_id=run_id,
-            verdict=ResultVerdict.FAILED,
-            run_mode=run_mode,
-            solver_mode=cur_mapping.solver_mode,
-            scenario_watermark=(run_mode == RunMode.SCENARIO),
-            optimality_level=cur_mapping.optimality_level,
-            legality_diagnostics=(),
-            missing_inputs=(f"Internal failure: {type(exc).__name__}: {exc}",),
-            assumption_overrides=overrides,
-            gate_results=(),
-            state_trace=fsm.trace,
-        )
-        return PipelineRunOutput(result=res, bundle=None, summary_md="", analysis_html="")
+        return _handle_unexpected_failure(exc, "Planning")
 
     assert cur_workload is not None and cur_hw is not None
 
+    try:
+        return _execute_and_deliver_pipeline(
+            fsm=fsm,
+            run_id=run_id,
+            cur_workload=cur_workload,
+            cur_hw=cur_hw,
+            cur_mapping=cur_mapping,
+            plan=plan,
+            run_mode=run_mode,
+            store_root=store_root,
+            output_dir=output_dir,
+            replay_command=replay_command,
+            narrative_provider=narrative_provider,
+        )
+    except Exception as exc:
+        return _handle_unexpected_failure(exc, fsm.state.value)
+
+
+def _execute_and_deliver_pipeline(
+    *,
+    fsm: BoundedOrchestratorFSM,
+    run_id: str,
+    cur_workload: WorkloadIR,
+    cur_hw: HardwarePerformanceIR,
+    cur_mapping: MappingIR,
+    plan,
+    run_mode: RunMode,
+    store_root: Path | None,
+    output_dir: Path | None,
+    replay_command: str,
+    narrative_provider: Callable[[int, EvidenceRegistry], NarrativePayload] | None,
+) -> PipelineRunOutput:
     # 2. Planning -> Executing -> Validating <-> Revising (bounded max_revisions = 2)
     checker = LegalityChecker()
     conservator = ConservationValidator()

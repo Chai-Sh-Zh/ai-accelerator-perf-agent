@@ -72,12 +72,13 @@ _IDENTIFIER_STRIP_PATTERNS = (
     re.compile(r"(?:第\s*\d+\s*步|阶段\s*\d+[A-Z]?|\d+\s*步瀑布|\d+\s*态状态机|\d+\s*道门禁|\d+\s*个\s*Slice)"),
 )
 
-# Quantitative number extractor: captures optional sign, decimals, scientific notation (e.g. 1e9), and unit/suffix (incl. 'c')
+# Quantitative number extractor: captures optional sign, decimals, scientific notation (e.g. 1e9),
+# known units (spaced or tight), and arbitrary tight unit suffixes (e.g. 999999us, 999999B, 1234tok/s).
 _QUANT_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
     r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-    r"\s*(%|pp|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|K|M|B/c|B/cycle|cycles|cyc|ms|TOPS|MAC/c|MAC/B|OP/B|x|×|c)?"
-    r"(?![A-Za-z0-9_])",
+    r"(?:\s*(B/cycle|B/c|KiB|MiB|GiB|KB|MB|GB|Ki|Mi|cycles|cyc|ms|us|ns|TOPS|MAC/c|MAC/B|OP/B|tok/s|pp|%|K|M|B|s|x|×|c)(?![A-Za-z0-9_])"
+    r"|([A-Za-zµμ/]+)(?![A-Za-z0-9_]))?",
     re.I,
 )
 
@@ -93,14 +94,14 @@ class ExtractedNumericToken:
 
 def extract_numeric_claims(text: str) -> list[ExtractedNumericToken]:
     """Extract quantitative numeric claims from narrative text after stripping hardware/spec identifiers."""
-    scrubbed = text
+    scrubbed = text.replace("\u2212", "-").replace("\uff0d", "-")
     for pat in _IDENTIFIER_STRIP_PATTERNS:
         scrubbed = pat.sub(" ", scrubbed)
 
     tokens: list[ExtractedNumericToken] = []
     for m in _QUANT_NUM_RE.finditer(scrubbed):
         num_str = m.group(1).replace(",", "")
-        unit = (m.group(2) or "").strip()
+        unit = (m.group(2) or m.group(3) or "").strip()
         try:
             val = float(num_str)
         except ValueError:
