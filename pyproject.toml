@@ -22,6 +22,7 @@ perf-agent = "perf_agent.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"perf_agent.audit_harness" = ["*.mjs"]
 "perf_agent.reporting" = ["templates/*.j2"]
 
 [tool.ruff]

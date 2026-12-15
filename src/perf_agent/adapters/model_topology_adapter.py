@@ -48,16 +48,18 @@ def load_minicpm5_topology() -> MiniCPM5Topology:
     return topology
 
 
-def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
+def build_linear_workload(*, batch=1, sequence=4096, fusion=False, m_align_slice=1):
     """Construct the executable linear subset with its own parameter scope."""
     from perf_agent.ir.base import EngineType, ExecutionPhase, QuantFormat
-    from perf_agent.ir.workload import OperatorNode, WorkloadIR
+    from perf_agent.ir.workload import MoESpec, OperatorNode, WorkloadIR
 
     if type(batch) is not int or batch < 1 or type(sequence) is not int or not 1 <= sequence <= 524288:
         raise ValueError("Positive integer batch and sequence within the context window required")
     topology = load_minicpm5_topology()
     ops = []
     rows = batch * sequence
+    base, remainder = divmod(topology.top_k * rows, topology.experts)
+    histogram = tuple(base + (expert < remainder) for expert in range(topology.experts))
 
     def linear(name, k, n, *, count=rows, quant=QuantFormat.W4A16_G128_SCALE):
         ops.append(OperatorNode(op_id=name, op_type="linear", engine_hint=EngineType.TAE,
@@ -79,9 +81,7 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
         else:
             linear(f"{prefix}.router", 2048, 160, quant=QuantFormat.W16A16)
             # Uniform packed route, with exact total token-expert assignments.
-            base, remainder = divmod(16 * rows, 160)
-            for expert in range(160):
-                count = base + (expert < remainder)
+            for expert, count in enumerate(histogram):
                 if count:
                     linear(f"{prefix}.expert_{expert}.gate_up", 2048, 1024, count=count)
                     linear(f"{prefix}.expert_{expert}.down", 512, 2048, count=count)
@@ -95,4 +95,7 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False):
         execution_phase=ExecutionPhase.PREFILL, batch_size=batch, seq_len=sequence, kv_len=0,
         chunk_size=sequence, expected_total_params=sum(op.effective_param_count for op in ops),
         operators=tuple(ops), edges=(),
+        moe_spec=MoESpec(batch_seq_lens=(sequence,) * batch, expert_tokens_logical=histogram,
+                         expert_tokens_exec=histogram, shared_tokens_logical=rows,
+                         shared_tokens_exec=rows, m_align_slice=m_align_slice),
         notes="Linear backbone diagnostic scope. Attention and non-linear execution excluded.")

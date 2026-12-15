@@ -89,3 +89,9 @@ PYTHONPATH=src python3 -m perf_agent minicpm5 --out-dir ./runs/m1b-diagnostics -
 PYTHONPATH=src python3 -m unittest discover -s tests -q
 ruff check src tests
 ```
+
+## 固定版本 Tier 0 实测更新
+
+Gerrit SSH 的 ai_soc/arch_model HEAD 为 ee3b5815c2eb3ed976cd607b5b9f510a8fea3d5b。独立干净检出运行 audit/run_checks.sh，257/257 通过。通过 minicpm5 --reference-dir 指定该检出后，夹具用 Node 加载 engine/arch_engine.ts，与 Python solve_workload 的 everest_rtl_2slice 结果逐项比较。
+
+本轮选定 4 档 M（16、64、128、256）与 4 种 MiniCPM5 投影的笛卡尔积作为固定 16 例。每例原生、关闭描述符/DDR 延迟/L1 效率/启动收尾后的原生、参考 T_critical 三组周期分别记录。实际 0/16 达到 2% 门槛，最大残差 125%。参考版本可用，求解定义与硬件配置的进一步对齐仍是验收阻塞。线性诊断现在以实际执行直方图构造 MoESpec，并将其交给 Gate 2。

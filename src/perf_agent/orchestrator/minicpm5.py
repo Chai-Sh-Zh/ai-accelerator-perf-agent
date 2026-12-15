@@ -84,7 +84,7 @@ def deliver_linear_diagnostics(output_dir: Path, *,
     hw = hw or load_hardware_performance_ir()
     reports = []
     for fused in (False, True):
-        workload = build_linear_workload(sequence=1, fusion=fused)
+        workload = build_linear_workload(sequence=1, fusion=fused, m_align_slice=hw.tae_efficiency.m_align_slice)
         mapping = MappingIR(
             mapping_id=f"minicpm5_linear_qkv_fusion_{int(fused)}",
             enable_auto_retile=True,

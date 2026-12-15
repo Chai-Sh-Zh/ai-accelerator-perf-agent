@@ -35,7 +35,52 @@ def _verify_reference(repository: Path) -> dict[str, object]:
     baseline = subprocess.run(["bash", "audit/run_checks.sh"], cwd=repository,
                               capture_output=True, text=True, timeout=180)
     passed = baseline.returncode == 0 and "ALL PASS (257/257 checks)" in baseline.stdout
-    return {"status": "BASELINE_PASSED" if passed else "BASELINE_FAILED",
+    alignment = compare_overlap(repository) if passed else None
+    status = "BASELINE_FAILED"
+    if alignment:
+        status = "ALIGNED" if alignment["alignment_passed"] else "ALIGNMENT_FAILED"
+    return {"status": status,
             "expected_commit": PINNED_COMMIT, "actual_commit": commit,
-            "baseline_passed": passed, "alignment_passed": False,
+            "baseline_passed": passed, "alignment_passed": bool(alignment and alignment["alignment_passed"]),
+            "oracle_diff_report": alignment,
             "checks_passed": 257 if passed else None, "returncode": baseline.returncode}
+
+
+# Frozen matrix: four token counts crossed with four MiniCPM5 projection shapes.
+OVERLAP_CASES = tuple((m, k, n) for m in (16, 64, 128, 256)
+                      for k, n in ((2048, 8192), (2048, 256), (2048, 1024), (512, 2048)))
+
+
+def compare_overlap(repository: Path) -> dict[str, object]:
+    """Run both engines on identical raw-W4A16 projections under the RTL profile."""
+    import json
+    from dataclasses import replace
+
+    from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+    from perf_agent.engine.tile_pipeline import solve_workload
+    from perf_agent.ir.base import EvidenceRegistry, RunMode
+    from perf_agent.ir.mapping import MappingIR
+    from perf_agent.ir.workload import make_q_gate_proj_workload
+
+    reference = subprocess.run(['node', str(Path(__file__).with_name('overlap.mjs')), str(repository.resolve())],
+                               input=json.dumps(OVERLAP_CASES), capture_output=True, text=True,
+                               check=True, timeout=90)
+    hw = load_hardware_performance_ir(profile_id='everest_rtl_2slice')
+    mapping = MappingIR(mapping_id='tier0_native')
+    switches = dict(enable_descriptor_overhead=False, enable_ddr_latency=False,
+                    enable_l1_efficiency=False, enable_op_startup_teardown=False)
+    aligned = replace(mapping, mapping_id='tier0_aligned', **switches)
+    rows = []
+    for (m, k, n), oracle in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
+        workload = make_q_gate_proj_workload(seq_len=m, k_dim=k, n_dim=n)
+        cycles = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
+                                 assumption_overrides={}, registry=EvidenceRegistry()).total_cycles
+                  for policy in (mapping, aligned)]
+        residual = abs(cycles[1] - oracle) / oracle
+        rows.append({'shape_mkn': [m, k, n], 'native_cycles': cycles[0], 'aligned_cycles': cycles[1],
+                     'reference_cycles': oracle, 'unexplained_residual': residual, 'passed': residual <= 0.02})
+    return {'profile': hw.profile_id, 'input_diff': {'shape_and_precision': 'shared W4A16 raw'},
+            'definition_diff': {'native': 'tile pipeline total_cycles', 'reference': 'legacy T_critical'},
+            'native_only_terms': {'aligned_switches': switches}, 'cases': rows,
+            'unexplained_residual': max(row['unexplained_residual'] for row in rows),
+            'alignment_passed': all(row['passed'] for row in rows)}
