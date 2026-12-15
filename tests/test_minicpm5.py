@@ -136,16 +136,17 @@ class MiniCPM5Tests(unittest.TestCase):
             "perf_agent.orchestrator.minicpm5.decode_sequence", return_value={}
         ) as decode, patch("perf_agent.orchestrator.minicpm5.decode_step", return_value={}) as step:
             deliver_minicpm5(Path(directory))
-            prefill.assert_called_once_with(hw=hw)
-            decode.assert_called_once_with(hw=hw)
+            prefill.assert_called_once_with(hw=hw, alpha=1.0, chunk_size=None)
+            decode.assert_called_once_with(hw=hw, alpha=1.0)
             self.assertEqual(step.call_count, 3)
             self.assertTrue(all(call.kwargs["hw"] is hw for call in step.call_args_list))
 
     def test_hw_discovery_ignores_unrelated_checkouts(self):
+        import runpy
         from unittest.mock import patch
 
-        from test_e2e_cli_and_reproducibility import _discover_live_hw_cfg as e2e_discover
-        from test_hw_cfg_adapter import _discover_live_hw_cfg as hw_discover
+        e2e_discover = runpy.run_path(str(Path(__file__).with_name('test_e2e_cli_and_reproducibility.py')))['_discover_live_hw_cfg']
+        hw_discover = runpy.run_path(str(Path(__file__).with_name('test_hw_cfg_adapter.py')))['_discover_live_hw_cfg']
 
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             parent = Path(directory)
@@ -187,6 +188,10 @@ class MiniCPM5Tests(unittest.TestCase):
         values = [decode_step(16, 4097, alpha)["ddr_lb_cycles"] for alpha in (1, 2, 3.5)]
         self.assertGreater(values[0], values[1])
         self.assertGreater(values[1], values[2])
+
+    def test_alpha_rejects_boolean(self):
+        with self.assertRaises(ValueError):
+            routing_summary(1, True)
 
     def test_reference_missing_checkout_is_reported(self):
         from perf_agent.audit_harness.arch_model_diff_harness import verify_reference

@@ -149,7 +149,8 @@
         "logical_bytes": { "type": "number", "minimum": 0 },
         "residency_state": { "$ref": "#/$defs/ResidencyState" },
         "requires_multi_pass_reduction": { "type": "boolean" },
-        "reduction_row_bytes": { "type": "integer", "minimum": 0 }
+        "reduction_row_bytes": { "type": "integer", "minimum": 0 },
+        "ldma_staging_tile_bytes": { "type": "integer", "minimum": 0 }
       }
     },
     "MoESpec": {

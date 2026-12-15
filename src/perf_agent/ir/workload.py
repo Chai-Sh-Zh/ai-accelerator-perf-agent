@@ -52,6 +52,7 @@ class TensorEdge:
     residency_state: ResidencyState
     requires_multi_pass_reduction: bool = False
     reduction_row_bytes: int = 0
+    ldma_staging_tile_bytes: int = 0
 
 
 @dataclass(frozen=True)

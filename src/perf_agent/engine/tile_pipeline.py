@@ -1030,24 +1030,31 @@ def _solve_non_mac_op(
     attention_macs = 0
     historical_kv = 0
     reduction_bytes = 0
-    if op.op_type in {"causal_flash_attention", "split_kv_attention"}:
+    if op.op_type in {"causal_flash_attention", "split_kv_attention",
+                      "attention_sigmoid_gate"}:
         if workload is None:
             raise ValueError("Attention requires workload sequence and KV context")
         # QK and AV, with the causal diagonal included for prefill. The graph
         # width is Hq*dh. Historical K/V has two KV heads of width 128.
         pairs = (workload.seq_len * (workload.seq_len + 1) // 2
-                 if op.op_type == "causal_flash_attention" else workload.kv_len + 1)
+                 if op.op_type in {"causal_flash_attention", "attention_sigmoid_gate"} and not workload.kv_len
+                 else workload.kv_len + 1)
         attention_macs = workload.batch_size * 2 * op.n_dim * pairs
         historical_kv = workload.batch_size * workload.kv_len * 2 * 2 * 128 * 2
         in_bytes += historical_kv
         ddr_rd += historical_kv
-        if op.op_type == "split_kv_attention":
+        if op.op_type == "split_kv_attention" or (op.op_type == "attention_sigmoid_gate" and workload.kv_len):
             # FP32 partial output and two LSE statistics per query head.
             reduction_bytes = workload.batch_size * (op.n_dim // 128) * 130 * 4 * cfg.num_slices
     if is_view:
         # Views carry dependency metadata and alias the source allocation.
         # Consumers account for their actual reads.
         elems = in_bytes = out_bytes = ddr_rd = ddr_wr = 0.0
+    if op.op_type == "embedding":
+        # Only selected vocabulary rows are fetched. The complete table remains
+        # in parameter scope without becoming per-request memory traffic.
+        in_bytes = op.m_tokens * op.n_dim * op.quant_format.weight_bytes_per_param
+        ddr_rd = in_bytes
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1057,7 +1064,7 @@ def _solve_non_mac_op(
     )
 
     t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + out_bytes + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    t_l1 = (in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1067,8 +1074,23 @@ def _solve_non_mac_op(
     if op.engine_hint == EngineType.VAE:
         slices = cfg.num_slices
         # Nonlinear transcendental ops (silu/sigmoid/rmsnorm/rope) take ~4 vector instructions per element
-        ops_per_elem = 4.0 if op.op_type in {"silu", "sigmoid", "rmsnorm", "rope", "softmax"} else 1.0
+        vector_instructions = {
+            "silu": 4.0, "sigmoid": 4.0, "rmsnorm": 4.0,
+            "rope": 4.0, "softmax": 4.0,
+            "swiglu": 5.0, "packed_swiglu": 5.0,
+            "sigmoid_mul": 5.0, "residual_add_rmsnorm": 5.0,
+            "sigmoid_bias": 5.0, "gather_normalize_scale": 7.0,
+        }
+        ops_per_elem = vector_instructions.get(op.op_type, 1.0)
         vec_ops = elems * ops_per_elem
+        if op.op_type == "rope_kv_append":
+            # Only Q and K are rotated. V is copied into the append buffer.
+            vec_ops = op.m_tokens * ((op.n_dim - 256) * 4 + 256)
+        if attention_macs:
+            # Softmax works on Hq scores for every query/key pair.
+            vec_ops = workload.batch_size * (op.n_dim // 128) * pairs * 4
+            if op.op_type == "attention_sigmoid_gate":
+                vec_ops += elems * 5
         if (
             run_mode == RunMode.SCENARIO
             and "vae_elem_per_cycle_per_slice" in assumption_overrides
@@ -1100,6 +1122,10 @@ def _solve_non_mac_op(
                 interval_param = "trans_l1_bw_bytes"
         bottleneck = BottleneckLabel.DISPATCH_LAYOUT_OVERHEAD
         peak_rate = 128.0
+    elif op.engine_hint in {EngineType.LDMA0, EngineType.LDMA1}:
+        t_comp = 0.0
+        peak_rate = 1.0
+        bottleneck = BottleneckLabel.STEADY_DDR_WEIGHT
     else:
         # RVV fallback
         if (

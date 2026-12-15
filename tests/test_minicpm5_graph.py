@@ -2,6 +2,7 @@ import json
 import unittest
 from collections import Counter
 from dataclasses import replace
+from itertools import product
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
 from perf_agent.adapters.minicpm5_graph import build_minicpm5_graph
@@ -12,6 +13,93 @@ from perf_agent.ir.schema_validator import load_ir_schema, validate_against_sche
 
 
 class MiniCPM5GraphTests(unittest.TestCase):
+    def test_trans_materializations_have_capacity_checked_ldma_staging(self):
+        from perf_agent.engine.legality import LegalityChecker, auto_retile_mapping
+        from perf_agent.ir.base import ResidencyState
+
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw)
+        trans_ids = {op.op_id for op in graph.operators if op.engine_hint == EngineType.TRANS}
+        staged = [edge for edge in graph.edges
+                  if edge.src_op in trans_ids or edge.dst_op in trans_ids]
+        materialized = [edge for edge in staged
+                        if edge.residency_state == ResidencyState.MATERIALIZED_DDR]
+        self.assertTrue(materialized)
+        self.assertTrue(all(edge.ldma_staging_tile_bytes > 0 for edge in materialized))
+        mapping, _ = auto_retile_mapping(graph, hw, MappingIR(mapping_id='staging'))
+        self.assertTrue(LegalityChecker().check(graph, hw, mapping).is_legal)
+        broken = replace(graph, edges=tuple(replace(edge, ldma_staging_tile_bytes=0)
+                                           for edge in graph.edges))
+        diagnostics = LegalityChecker().check(broken, hw, mapping).diagnostics
+        self.assertIn('DVE_TRANS_ILLEGAL_MEM_SPACE', {item.code for item in diagnostics})
+
+    def test_combined_fusions_preserve_parameters_and_residual_branches(self):
+        hw = load_hardware_performance_ir()
+        for mask in product((False, True), repeat=7):
+            graph = build_minicpm5_graph(hw, sequence=1, fusion_mask_7bit=mask)
+            with self.subTest(mask=mask):
+                self.assertEqual(graph.parsed_total_params(), 15002552320)
+                if mask[0]:
+                    edges = {(edge.src_op, edge.dst_op) for edge in graph.edges}
+                    self.assertIn(('layer_00.attention_residual_skip',
+                                   'layer_00.ffn_residual'), edges)
+                    self.assertIn(('layer_00.attention_residual_normalized',
+                                   'layer_00.dense_gate'), edges)
+                    self.assertIn(('layer_27.ffn_residual_normalized', 'last_token'), edges)
+
+    def test_qkv_fusion_conserves_parameters_and_dependencies(self):
+        hw = load_hardware_performance_ir()
+        for bit in range(7):
+            mask = tuple(index == bit for index in range(7))
+            graph = build_minicpm5_graph(hw, fusion_mask_7bit=mask)
+            self.assertEqual(graph.parsed_total_params(), 15002552320)
+            self.assertEqual(validate_against_schema(json.loads(canonical_json(graph)),
+                                                    load_ir_schema('workload_ir')), [])
+        graph = build_minicpm5_graph(hw, fusion_mask_7bit=(False, True, False, False, False, False, False))
+        fused = [op for op in graph.operators if op.op_id.endswith('.qkv_gate_proj')]
+        self.assertEqual(len(fused), 28)
+        self.assertTrue(all(op.k_dim == 2048 and op.n_dim == 8704 for op in fused))
+        self.assertFalse(any(op.op_id.endswith(('.k_proj', '.v_proj')) for op in graph.operators))
+        for invalid in ((True,), (False,) * 6 + (1,), None):
+            with self.assertRaises(ValueError):
+                build_minicpm5_graph(hw, fusion_mask_7bit=invalid)
+
+    def test_all_fusion_switches_change_graph_and_preserve_parameter_scope(self):
+        hw = load_hardware_performance_ir()
+        baseline = build_minicpm5_graph(hw)
+        for bit in range(7):
+            mask = tuple(index == bit for index in range(7))
+            fused = build_minicpm5_graph(hw, fusion_mask_7bit=mask)
+            with self.subTest(fusion_bit=bit):
+                self.assertNotEqual(tuple(op.op_type for op in baseline.operators),
+                                    tuple(op.op_type for op in fused.operators))
+                self.assertEqual(fused.parsed_total_params(), baseline.parsed_total_params())
+                self.assertEqual(validate_against_schema(json.loads(canonical_json(fused)),
+                                                        load_ir_schema('workload_ir')), [])
+
+    def test_embedding_fetches_selected_quantized_rows(self):
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw, batch=2, sequence=3)
+        embedding = graph.operators[0]
+        result = solve_workload(
+            workload=replace(graph, operators=(embedding,), edges=()), hw=hw,
+            mapping=MappingIR(mapping_id='embedding'), run_mode=RunMode.SCENARIO,
+            assumption_overrides={}, registry=EvidenceRegistry(),
+        ).operator_results[0]
+        self.assertEqual(result.ddr_read_bytes, 6 * 2048 * 0.515625)
+        self.assertIsNone(result.t_total_interval)
+        self.assertEqual(result.t_total, result.ddr_total_bytes / hw.active_ddr_bw_eff)
+
+    def test_views_preserve_source_residency_and_output_extent(self):
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw)
+        edges = {edge.edge_id: edge for edge in graph.edges}
+        source = edges['layer_00.q_gate_proj->layer_00.q_view']
+        view = edges['layer_00.q_view->layer_00.rope_q']
+        self.assertEqual(source.logical_bytes, 4096 * 8192 * 2)
+        self.assertEqual(view.logical_bytes, 4096 * 4096 * 2)
+        self.assertEqual(source.residency_state, view.residency_state)
+
     def test_grouped_linear_reads_each_nonempty_expert(self):
         hw = load_hardware_performance_ir()
         graph = build_minicpm5_graph(hw, sequence=1)

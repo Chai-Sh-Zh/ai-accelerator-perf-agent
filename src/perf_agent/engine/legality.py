@@ -10,6 +10,7 @@ from perf_agent.ir.base import (
     EngineType,
     MemorySpace,
     QuantFormat,
+    ResidencyState,
     RunMode,
 )
 from perf_agent.ir.hardware import HardwarePerformanceIR
@@ -343,8 +344,22 @@ class LegalityChecker:
 
             # Check implicit workload edge DDR residency for L1-only engines (DVE / TRANS)
             if op.engine_hint in self._L1_ONLY_ENGINES:
+                staged_edges = [edge for edge in workload.edges
+                                if (edge.src_op == op.op_id or edge.dst_op == op.op_id)
+                                and edge.residency_state == ResidencyState.MATERIALIZED_DDR]
+                staging_bytes = 2 * sum(edge.ldma_staging_tile_bytes for edge in staged_edges)
+                if staging_bytes + fp.l1_total_bytes > cfg.l1_size_bytes:
+                    diags.append(ConstraintDiagnostic(
+                        code='LDMA_STAGING_L1_OVERFLOW', subsystem='L1_SRAM',
+                        message='LDMA ping-pong staging and operator buffers exceed L1 capacity.',
+                        observed=staging_bytes + fp.l1_total_bytes, limit=cfg.l1_size_bytes,
+                        unit='bytes', op_id=op.op_id))
                 for edge in workload.edges:
                     if (edge.src_op == op.op_id or edge.dst_op == op.op_id) and edge.residency_state.value == "materialized_ddr":
+                        if (op.engine_hint == EngineType.TRANS
+                                and 0 < edge.ldma_staging_tile_bytes <= edge.logical_bytes
+                                and edge.ldma_staging_tile_bytes % cfg.l1_alignment_size_bytes == 0):
+                            continue
                         diags.append(
                             ConstraintDiagnostic(
                                 code="DVE_TRANS_ILLEGAL_MEM_SPACE",
@@ -610,6 +625,47 @@ class LegalityChecker:
                     )
                 )
 
+        if workload.edges:
+            # A graph's operators reuse the same static weight library and
+            # materialize intermediate tensors according to their lifetimes.
+            # Summing each operator's hypothetical DDR scratch allocation
+            # counts both repeatedly loaded weights and nonconcurrent buffers.
+            static_weights = sum(
+                math.ceil(op.effective_param_count * op.quant_format.weight_bytes_per_param)
+                for op in workload.operators
+            )
+            peak_operator_scratch = max(
+                (math.ceil(op.m_tokens * op.k_dim * op.act_bytes_per_elem)
+                 + math.ceil(op.m_tokens * op.n_dim * op.out_bytes_per_elem)
+                 for op in workload.operators),
+                default=0,
+            )
+            # Retain every materialized allocation until its last consumer.
+            order = {op.op_id: index for index, op in enumerate(workload.operators)}
+            allocations = {}
+            for edge in workload.edges:
+                if edge.residency_state == ResidencyState.MATERIALIZED_DDR:
+                    # Subgraph analyses may retain edges from external producers
+                    # and consumers. Treat their allocation as live at the
+                    # corresponding subgraph boundary.
+                    source_index = order.get(edge.src_op, 0)
+                    destination_index = order.get(edge.dst_op, len(order))
+                    start, end, size = allocations.get(
+                        edge.tensor_id, (source_index, destination_index, 0))
+                    allocations[edge.tensor_id] = (
+                        min(start, source_index), max(end, destination_index),
+                        max(size, edge.logical_bytes))
+            events = {}
+            for start, end, size in allocations.values():
+                events[start] = events.get(start, 0) + size
+                events[end + 1] = events.get(end + 1, 0) - size
+            live_bytes = peak_materialized = 0
+            for index in sorted(events):
+                live_bytes += events[index]
+                peak_materialized = max(peak_materialized, live_bytes)
+            total_ddr_bytes = (workload.extra_ddr_footprint_bytes + static_weights
+                               + peak_operator_scratch + peak_materialized)
+
         # 20. Global DDR capacity OOM check (64 GB)
         if total_ddr_bytes > cfg.ddr_capacity_bytes:
             diags.append(
@@ -650,10 +706,14 @@ def auto_retile_mapping(
             # Non-MAC L1 overflow auto-retiling via s_tile / l1_tile_n shrink
             s_tile = om.s_tile if om.s_tile is not None else op.m_tokens
             n1 = om.l1_tile_n
+            staging_bytes = 2 * sum(
+                edge.ldma_staging_tile_bytes for edge in workload.edges
+                if edge.src_op == op.op_id or edge.dst_op == op.op_id
+            )
             for _ in range(16):
                 cand = replace(om, s_tile=s_tile, l1_tile_n=n1)
                 fp = compute_op_buffer_footprint(op, cand, hw)
-                if fp.l1_total_bytes <= cfg.l1_size_bytes:
+                if fp.l1_total_bytes + staging_bytes <= cfg.l1_size_bytes:
                     break
                 if s_tile > cfg.num_slices:
                     s_tile = max(cfg.num_slices, s_tile // 2)

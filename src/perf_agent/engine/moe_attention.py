@@ -13,7 +13,7 @@ def routing_summary(tokens: int, alpha: float = 1.0, *,
                     hw: HardwarePerformanceIR | None = None) -> dict[str, object]:
     if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
         raise ValueError("tokens must be a positive integer")
-    if isinstance(alpha, bool) or not math.isfinite(alpha) or not 1 <= alpha <= 10:
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not 1 <= alpha <= 10:
         raise ValueError("alpha must be finite and within [1, 10]")
     t = load_minicpm5_topology()
     # A capped concentrated support gives a reproducible parametric skew boundary.

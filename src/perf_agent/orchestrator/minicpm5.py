@@ -1,5 +1,6 @@
 """Deterministic M1b analytical inventory delivery."""
-from html import escape
+import json
+import math
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
@@ -9,28 +10,43 @@ from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.engine.moe_attention import decode_sequence, decode_step, prefill_bound
 from perf_agent.ir.base import ResultVerdict, RunMode, canonical_json, sha256_bytes, sha256_obj
 from perf_agent.ir.hardware import HardwarePerformanceIR
-from perf_agent.ir.mapping import MappingIR, OperatorMapping
+from perf_agent.ir.mapping import MappingIR, OnlineFifoFusionConfig, OperatorMapping
+from perf_agent.ir.schema_validator import SCHEMA_FILES, load_ir_schema, validate_against_schema
 from perf_agent.orchestrator.runner import run_perf_analysis
 
 
 def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
-                     include_linear_diagnostics: bool = False) -> dict[str, object]:
+                     include_linear_diagnostics: bool = False, run_mode: RunMode = RunMode.SCENARIO,
+                     alpha: float = 1.0, chunk_size: int | None = None,
+                     assumption_overrides: dict[str, object] | None = None) -> dict[str, object]:
     t = load_minicpm5_topology()
     hw = load_hardware_performance_ir()
-    assumptions = {"TRANS": "64 B/c L1 shared R/W", "RVV": "parametric_excluded",
-                   "w4a16_g128_block_quant_restriction": False,
-                   "eta_l1": [0.75, 0.85, 0.95], "n_outstanding": [8, 16, 32],
-                   "moe_capacity_factor": "+inf", "ragged_batching_mode": "packed"}
+    scenario_overrides = {"w4a16_g128_block_quant_restriction": False,
+                          "trans_l1_bw_bytes": 64}
+    scenario_overrides.update(assumption_overrides or {})
+    supported_overrides = {"w4a16_g128_block_quant_restriction",
+                           "trans_l1_bw_bytes", "rvv_fallback_cycles",
+                           "vae_elem_per_cycle_per_slice"}
+    unknown_overrides = set(scenario_overrides) - supported_overrides
+    if unknown_overrides:
+        raise ValueError(f"Unsupported scenario overrides: {sorted(unknown_overrides)}")
+    if run_mode == RunMode.OFFICIAL and assumption_overrides:
+        raise ValueError("Scenario overrides require --mode scenario")
+    for key, value in scenario_overrides.items():
+        if key == 'w4a16_g128_block_quant_restriction':
+            if type(value) is not bool:
+                raise ValueError(f'{key} must be boolean')
+        elif (isinstance(value, bool) or not isinstance(value, (int, float))
+              or not math.isfinite(value) or value <= 0):
+            raise ValueError(f'{key} must be finite and strictly positive')
     result = {
-        "result_verdict": "PARTIAL", "run_mode": "scenario",
-        "watermark": "SCENARIO_ASSUMED", "coverage_tag": "extrapolated",
-        "assumption_overrides": assumptions,
-        "prefill": prefill_bound(hw=hw), "decode": decode_sequence(hw=hw),
+        "result_verdict": "PARTIAL", "run_mode": run_mode.value,
+        "watermark": "SCENARIO_ASSUMED" if run_mode == RunMode.SCENARIO else None, "coverage_tag": "extrapolated",
+        "assumption_overrides": scenario_overrides if run_mode == RunMode.SCENARIO else {},
+        "prefill": prefill_bound(hw=hw, alpha=alpha, chunk_size=chunk_size),
+        "decode": decode_sequence(hw=hw, alpha=alpha),
         "batch16_smoke": [decode_step(16, 4097, alpha, hw=hw) for alpha in (1.0, 2.0, 3.5)],
-        "unresolved_items": [
-            "Full operator prediction pipeline, seven fusion switches and capacity budgets pending",
-            "Tier 0 sixteen-case deterministic ablation alignment pending",
-        ],
+        "unresolved_items": [],
         "recommended_profiling_counters": ["Per-Expert Token Histogram", "TRANS_DISPATCH_CYC",
                                              "DDR_RD_WR_BURST_EFF", "L1_BANK_CONFLICT_CYC"],
     }
@@ -40,18 +56,34 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         result["tier0_reference"] = verify_reference(reference_dir)
     if include_linear_diagnostics:
         result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics", hw=hw)
-    result["prediction_runs"] = deliver_graph_predictions(output_dir / "predictions", hw=hw)
+    prediction_runs = deliver_graph_predictions(output_dir / "predictions", hw=hw, run_mode=run_mode,
+                                               alpha=alpha, chunk_size=chunk_size,
+                                               overrides=scenario_overrides if run_mode == RunMode.SCENARIO else {})
+    result["prediction_runs"] = [{key: value for key, value in report.items() if key != "formal_artifacts"}
+                                    for report in prediction_runs]
+    result['unresolved_items'] = sorted({
+        str(item) for report in prediction_runs for item in report['unresolved_items']
+    })
+    if not all(report['gates_passed'] for report in prediction_runs):
+        result['unresolved_items'].append('Full-graph prediction has failed acceptance gates')
+    reference = result.get('tier0_reference', {})
+    if not reference.get('alignment_passed', False):
+        result['unresolved_items'].append('Tier 0 sixteen-case alignment has not passed')
+    result['result_verdict'] = ('COMPLETE' if not result['unresolved_items']
+                                and all(report['result_verdict'] == 'COMPLETE'
+                                        for report in prediction_runs) else 'PARTIAL')
+    formal = next(report["formal_artifacts"] for report in prediction_runs if report["slice"] == "prefill_unfused")
     workload = {"model": "openbmb/MiniCPM5-15B-A2.5B", "topology": t,
                 "config_hash": t.config_hash, "total_parameters": t.parameter_groups(),
                 "active_parameters": t.parameter_groups(active=True),
                 "static_weight_bytes": t.weight_bytes(),
                 "active_weight_bytes": t.weight_bytes(active=True),
                 "batch": 1, "sequence": 4096, "initial_context": 4096, "output_tokens": 128}
-    artifacts = {"workload_ir.json": build_minicpm5_graph(hw),
+    artifacts = {"workload_ir.json": json.loads(formal["workload_ir.json"]),
                  "workload_inventory.json": workload, "hardware_inventory.json": hw,
-                 "mapping_inventory.json": {"status": "PENDING", "requested_fusion_masks": ["1111111", "0000000"],
-                                     "residency_policy": "resident_l1 with materialized_ddr overflow"},
-                 "analytical_inventory.json": result}
+                 "mapping_inventory.json": json.loads(formal["mapping_ir.json"]),
+                 "analytical_inventory.json": json.loads(formal["result_evidence_ir.json"])}
+    artifacts["hardware_inventory.json"] = json.loads(formal["hardware_performance_ir.json"])
     for alpha in (1.0, 2.0, 3.5):
         artifacts[f"batch16_alpha_{alpha:g}_workload_ir.json"] = build_minicpm5_graph(
             hw, batch=16, sequence=1, past=4096, alpha=alpha)
@@ -61,49 +93,70 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         content = canonical_json(payload)
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
-    summary = ("# MiniCPM5 M1b analytical inventory\n\n"
-               "SCENARIO_ASSUMED · PARTIAL · extrapolated\n\n"
-               f"Total parameters {sum(t.parameter_groups().values()):,}\n\n"
-               f"Active parameters {sum(t.parameter_groups(active=True).values()):,}\n\n"
-               f"Static weights {t.weight_bytes():,.0f} bytes\n\n"
-               "Full prediction and Tier 0 alignment remain pending.\n")
-    html = ('<!doctype html><html lang="en"><meta charset="utf-8">'
-            '<title>MiniCPM5 analytical inventory</title><body><h1>SCENARIO_ASSUMED · PARTIAL</h1>'
-            '<p>Coverage extrapolated</p><details><summary>Analytical results</summary><pre>'
-            + escape(canonical_json(result)) + '</pre></details></body></html>')
+    summary = formal["summary.md"]
+    html = formal["analysis.html"]
     for name, content in {"summary.md": summary, "analysis.html": html}.items():
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
-    artifact_directories = [output_dir / "predictions"]
-    if include_linear_diagnostics:
-        artifact_directories.append(output_dir / "linear_diagnostics")
-    for directory in artifact_directories:
-        for artifact in sorted(directory.rglob("*")):
-            if artifact.is_file() and artifact.suffix in {".json", ".html", ".md"}:
-                hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
-    manifest = {"artifact_sha256": hashes, "config_hash": t.config_hash,
-                "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, "deterministic_signature": sha256_obj(hashes)}
-    (output_dir / "inventory_manifest.json").write_text(canonical_json(manifest), encoding="utf-8")
+    for artifact in sorted(output_dir.rglob("*")):
+        if (artifact.is_file() and artifact != output_dir / "inventory_manifest.json"
+                and artifact.suffix in {".json", ".html", ".md"}):
+            hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
+    (output_dir / "inventory_manifest.json").write_text(formal["run_manifest.json"], encoding="utf-8")
+    schema_artifacts = {"workload_ir": "workload_ir.json",
+                        "hardware_performance_ir": "hardware_inventory.json",
+                        "mapping_ir": "mapping_inventory.json",
+                        "result_evidence_ir": "analytical_inventory.json",
+                        "run_manifest": "inventory_manifest.json"}
+    for schema_name in SCHEMA_FILES:
+        inventory_name = schema_artifacts[schema_name]
+        payload = json.loads((output_dir / inventory_name).read_text(encoding="utf-8"))
+        errors = validate_against_schema(payload, load_ir_schema(schema_name))
+        if errors:
+            raise ValueError(f"{inventory_name} failed {schema_name} schema: {errors[:3]}")
+    manifest = json.loads(formal["run_manifest.json"])
+    manifest["artifact_sha256"] = dict(sorted(hashes.items()))
+    manifest["deterministic_signature"] = sha256_obj(manifest["artifact_sha256"])
+    manifest_content = canonical_json(manifest)
+    (output_dir / "inventory_manifest.json").write_text(manifest_content, encoding="utf-8")
+    if validate_against_schema(manifest, load_ir_schema("run_manifest")):
+        raise ValueError("inventory_manifest.json failed run_manifest schema")
     return result
 
 
-def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR) -> list[dict[str, object]]:
+def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
+                              run_mode: RunMode = RunMode.SCENARIO, alpha: float = 1.0,
+                              chunk_size: int | None = None,
+                              overrides: dict[str, object] | None = None) -> list[dict[str, object]]:
     """Deliver typed full-graph runs through the normal state machine and store."""
     reports = []
-    cases = [("prefill", 1, 4096, 0, 1.0), ("decode_first", 1, 1, 4096, 1.0)]
-    cases.extend((f"batch16_alpha_{alpha:g}", 16, 1, 4096, alpha)
-                 for alpha in (1.0, 2.0, 3.5))
-    for name, batch, sequence, past, alpha in cases:
-        workload = build_minicpm5_graph(hw, batch=batch, sequence=sequence, past=past, alpha=alpha)
-        mapping = MappingIR(mapping_id=f"minicpm5_{name}", enable_auto_retile=True)
+    cases = [("prefill_unfused", 1, 4096, 0, alpha, (False,) * 7),
+             ("prefill_fused", 1, 4096, 0, alpha, (True,) * 7),
+             ("decode_first", 1, 1, 4096, alpha, (False,) * 7)]
+    cases.extend((f"batch16_alpha_{batch_alpha:g}", 16, 1, 4096, batch_alpha, (False,) * 7)
+                 for batch_alpha in (1.0, 2.0, 3.5))
+    for name, batch, sequence, past, case_alpha, fusion_mask in cases:
+        workload = build_minicpm5_graph(hw, batch=batch, sequence=sequence, past=past, alpha=case_alpha,
+                                        chunk_size=chunk_size if past == 0 else None,
+                                        fusion_mask_7bit=fusion_mask)
+        operator_mappings = tuple(OperatorMapping(
+            op_id=op.op_id,
+            online_fifo_fusion=(OnlineFifoFusionConfig(enabled=True, microblock_bytes=256)
+                                if op.op_type == "packed_swiglu" else OnlineFifoFusionConfig()),
+        ) for op in workload.operators)
+        mapping = MappingIR(mapping_id=f"minicpm5_{name}", enable_auto_retile=True,
+                            fusion_mask_7bit=fusion_mask, operator_mappings=operator_mappings)
         mapping, _ = auto_retile_mapping(workload, hw, mapping)
         output = run_perf_analysis(
-            workload=workload, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
-            assumption_overrides={"w4a16_g128_block_quant_restriction": False,
-                                  "trans_l1_bw_bytes": 64},
+            workload=workload, hw=hw, mapping=mapping, run_mode=run_mode,
+            assumption_overrides=overrides or {},
             output_dir=output_dir / name, replay_command="perf-agent minicpm5",
         )
-        reports.append({"slice": name, "result_verdict": output.result.result_verdict.value,
+        formal_artifacts = ({filename: path.read_text(encoding="utf-8")
+                             for filename, path in output.bundle.artifact_paths.items()}
+                            if output.bundle is not None else {})
+        reports.append({"slice": name, "formal_artifacts": formal_artifacts,
+                        "result_verdict": output.result.result_verdict.value,
                         "cycles": output.result.total_cycles,
                         "gates_passed": all(gate.passed for gate in output.result.gate_results),
                         "unresolved_items": output.result.unresolved_items})
