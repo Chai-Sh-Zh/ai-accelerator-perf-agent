@@ -681,6 +681,8 @@ def _solve_linear_physics_strict(
                     total_ddr_wr += last_out_bytes
                     total_l1_rd_out += last_out_bytes
 
+    if om.online_fifo_fusion.enabled:
+        total_l1_wr_out = 0.0
     total_l1_rd = total_l1_rd_act + total_l1_rd_wgt + total_l1_rd_out
     total_l1_wr = total_l1_wr_act + total_l1_wr_wgt + total_l1_wr_out
     total_l0_mdma = total_l0_mdma_act + total_l0_mdma_wgt
@@ -1077,7 +1079,12 @@ def _solve_non_mac_op(
     )
 
     t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    fifo_input = (sum(edge.logical_bytes for edge in input_edges
+                      if edge.residency_state == ResidencyState.FUSED_ONLINE_FIFO)
+                  if input_edges else
+                  (in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0))
+    l1_input = in_bytes - fifo_input
+    t_l1 = (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1201,7 +1208,7 @@ def _solve_non_mac_op(
         l1_logical_bytes={"Act": in_bytes, "Wgt": norm_weights, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
         l3_phys_mem_rd_bytes={
             "DDR": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": 0.0},
-            "L1": {"Act": in_bytes, "Wgt": norm_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
+            "L1": {"Act": l1_input, "Wgt": norm_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
@@ -1220,7 +1227,7 @@ def _solve_non_mac_op(
         },
         l4_link_bytes={
             "DDR": ddr_tot,
-            "L1": in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+            "L1": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
             "Online_FIFO": in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0,
         },
@@ -1274,7 +1281,7 @@ def _solve_non_mac_op(
         "compute_cycles": (elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0)
         + matrix_cycles,
         "ddr_bytes": ddr_tot,
-        "l1_bytes": in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+        "l1_bytes": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
         "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }
