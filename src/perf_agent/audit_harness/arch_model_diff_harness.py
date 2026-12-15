@@ -57,6 +57,7 @@ def compare_overlap(repository: Path) -> dict[str, object]:
     from dataclasses import replace
 
     from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+    from perf_agent.engine.legality import LegalityChecker, auto_retile_mapping
     from perf_agent.engine.tile_pipeline import solve_workload
     from perf_agent.ir.base import EvidenceRegistry, RunMode
     from perf_agent.ir.mapping import MappingIR
@@ -73,9 +74,14 @@ def compare_overlap(repository: Path) -> dict[str, object]:
     rows = []
     for (m, k, n), measurement in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
         workload = make_q_gate_proj_workload(seq_len=m, k_dim=k, n_dim=n)
+        policies = [auto_retile_mapping(workload, hw, policy)[0] for policy in (mapping, aligned)]
+        for policy in policies:
+            legality = LegalityChecker().check(workload, hw, policy)
+            if not legality.is_legal:
+                raise ValueError(f"Illegal Tier 0 mapping for {(m, k, n)}: {legality.diagnostics}")
         solutions = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
                                  assumption_overrides={}, registry=EvidenceRegistry())
-                  for policy in (mapping, aligned)]
+                  for policy in policies]
         cycles = [solution.total_cycles for solution in solutions]
         op = solutions[1].operator_results[0]
         oracle = measurement['total_cycles']

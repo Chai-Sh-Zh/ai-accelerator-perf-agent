@@ -26,6 +26,9 @@ def _check_moe_three_stage(moe: MoESpec, num_slices: int) -> tuple[bool, str]:
 
     expected_routed = moe.top_k * t_valid
     expected_shared = moe.shared_experts * t_valid
+    for counts in (moe.expert_tokens_logical, moe.expert_tokens_exec):
+        if len(counts) != moe.num_experts or any(type(n) is not int or not 0 <= n <= t_valid for n in counts):
+            return False, "Top-K requires distinct experts per token and a complete expert histogram"
     sum_logical = sum(moe.expert_tokens_logical)
     if sum_logical != expected_routed:
         return False, f"Logical routed tokens {sum_logical} != K*T_valid ({expected_routed})"
@@ -104,6 +107,29 @@ class ConservationValidator:
                 "MoE operators require an explicit three-stage token specification."
                 if has_moe else "Non-MoE workload; MoE 3-stage conservation trivially satisfied."
             )
+        if workload.workload_id == "minicpm5":
+            by_id = {op.op_id: op for op in workload.operators}
+            parents = {oid: set() for oid in by_id}
+            for edge in workload.edges:
+                if edge.dst_op in parents and edge.src_op in by_id:
+                    parents[edge.dst_op].add(edge.src_op)
+            for oid, op in by_id.items():
+                if op.op_type != "embedding" and not parents[oid]:
+                    moe_ok, moe_detail = False, f"Missing tensor inputs for {oid}"
+                    break
+                if oid.endswith(".attention") and not any(
+                    source.endswith((".kv_append", ".kv_state_view")) for source in parents[oid]
+                ):
+                    moe_ok, moe_detail = False, f"Missing KV dependency for {oid}"
+                    break
+            if moe_ok and workload.moe_spec:
+                alignment = hw.configured_spec.num_slices * hw.tae_efficiency.m_align_slice
+                rows = sum(math.ceil(n / alignment) * alignment for n in workload.moe_spec.expert_tokens_exec)
+                for res in operator_results:
+                    op = by_id[res.op_id]
+                    if op.op_type == "grouped_linear" and res.dual_mac_util.executed_padded_macs != rows * op.k_dim * op.n_dim:
+                        moe_ok, moe_detail = False, f"Executed grouped MACs disagree with hardware padding for {op.op_id}"
+                        break
         checks.append(
             ConservationCheckItem(
                 check_id="GATE2_2_MOE_3STAGE",

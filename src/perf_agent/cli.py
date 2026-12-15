@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                                   chunk_size=args.chunk_size,
                                   assumption_overrides=_parse_overrides(args.override))
         print(json.dumps({"verdict": result["result_verdict"], "out_dir": str(args.out_dir)}))
-        return 0
+        return 1 if result["result_verdict"] == "INVALID" else 0
 
     if args.command == "verify-hw-cfg":
         hw_ir = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)

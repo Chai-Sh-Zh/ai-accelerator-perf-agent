@@ -111,6 +111,7 @@ class MiniCPM5GraphTests(unittest.TestCase):
             registry=EvidenceRegistry(),
         ).operator_results[0]
         self.assertEqual(result.dual_mac_util.useful_macs, grouped.useful_macs)
+        self.assertEqual(result.dual_mac_util.executed_padded_macs, 1024 * grouped.k_dim * grouped.n_dim)
         self.assertGreaterEqual(result.ddr_read_bytes,
                                 16 * grouped.k_dim * grouped.n_dim * 0.515625)
 
@@ -138,6 +139,8 @@ class MiniCPM5GraphTests(unittest.TestCase):
             )
             pairs = sequence * (sequence + 1) // 2 if not past else past + 1
             matrix_cycles = 2 * 4096 * pairs / hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16)
+            self.assertEqual(result.operator_results[0].dual_mac_util.useful_macs, 2 * 4096 * pairs)
+            self.assertEqual(result.operator_results[0].t_useful_compute, matrix_cycles)
             self.assertGreaterEqual(result.total_cycles, matrix_cycles)
             self.assertGreaterEqual(result.lower_bounds.t_phys_abs_lb, matrix_cycles)
             self.assertGreaterEqual(result.operator_results[0].ddr_read_bytes, past * 1024)

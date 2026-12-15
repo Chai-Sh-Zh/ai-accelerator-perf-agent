@@ -382,6 +382,7 @@ def _solve_linear_physics_strict(
     is_external_input: bool = True,
     is_external_output: bool = True,
     op_unresolved_tbds: frozenset[str] | None = None,
+    row_alignment_per_slice: int = 1,
     _mac_core_override: float | None = None,
     _suppress_interval: bool = False,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
@@ -499,7 +500,7 @@ def _solve_linear_physics_strict(
     for sp in range(s_passes):
         s_cur = min(s_tile, s_total - sp * s_tile)
         per_slice_tokens = math.ceil(s_cur / slices)
-        s_padded = per_slice_tokens * slices
+        s_padded = math.ceil(per_slice_tokens / row_alignment_per_slice) * row_alignment_per_slice * slices
 
         for kp in range(k_passes):
             k_cur = min(k_tile, k_total - kp * k_tile)
@@ -1028,6 +1029,7 @@ def _solve_non_mac_op(
         ddr_wr = sum(max(edge.logical_bytes for edge in group) for group in tensors.values()
                      if any(edge.residency_state == ResidencyState.MATERIALIZED_DDR for edge in group))
     attention_macs = 0
+    matrix_cycles = 0.0
     historical_kv = 0
     reduction_bytes = 0
     if op.op_type in {"causal_flash_attention", "split_kv_attention",
@@ -1055,6 +1057,17 @@ def _solve_non_mac_op(
         # in parameter scope without becoming per-request memory traffic.
         in_bytes = op.m_tokens * op.n_dim * op.quant_format.weight_bytes_per_param
         ddr_rd = in_bytes
+    norm_weights = (op.param_count * op.quant_format.weight_bytes_per_param
+                    if op.op_type in {"rmsnorm", "residual_add_rmsnorm"} else 0.0)
+    kv_write = 0.0
+    if op.op_type in {"kv_append", "rope_kv_append"}:
+        # Frozen MiniCPM5 has two KV heads of width 128, K and V, in BF16.
+        kv_write = op.m_tokens * 2 * 2 * 128 * 2
+    # Materialization already writes the current KV (or the combined QKV tensor).
+    extra_kv_write = max(0.0, kv_write - ddr_wr)
+    ddr_wr += extra_kv_write
+    out_bytes += extra_kv_write
+    ddr_rd += norm_weights
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1064,7 +1077,7 @@ def _solve_non_mac_op(
     )
 
     t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    t_l1 = (in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1142,10 +1155,11 @@ def _solve_non_mac_op(
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 1.0
 
+    matrix_peak = float(hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16))
     if attention_macs:
         # Attention's matrix work uses BF16 TAE throughput. The vector phase
         # remains exposed in this Level 1 serialized analytical schedule.
-        matrix_cycles = attention_macs / hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16)
+        matrix_cycles = attention_macs / matrix_peak
         t_comp += matrix_cycles
         if t_low_comp is not None and t_high_comp is not None:
             t_low_comp += matrix_cycles
@@ -1153,6 +1167,7 @@ def _solve_non_mac_op(
         bottleneck = BottleneckLabel.COMPUTE_TENSOR
 
     t_overlap_lb = max(
+        matrix_cycles,
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
         (in_bytes + out_bytes + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
@@ -1167,35 +1182,36 @@ def _solve_non_mac_op(
             parameter=interval_param,
         )
 
+    matrix_util = matrix_cycles / t_total if attention_macs else None
     dual_util = DualMacUtilization(
-        is_mac_op=False,
-        eta_eff_engine=None,
-        eta_exec_engine=None,
-        eta_shape=None,
-        eta_eff_core_tae=None,
-        eta_exec_core_tae=None,
-        useful_macs=0,
-        executed_padded_macs=0,
-        engine_peak_macs_per_cycle=0.0,
+        is_mac_op=bool(attention_macs),
+        eta_eff_engine=matrix_util,
+        eta_exec_engine=matrix_util,
+        eta_shape=1.0 if attention_macs else None,
+        eta_eff_core_tae=matrix_util,
+        eta_exec_core_tae=matrix_util,
+        useful_macs=attention_macs,
+        executed_padded_macs=attention_macs,
+        engine_peak_macs_per_cycle=matrix_peak if attention_macs else 0.0,
         core_tae_peak_macs_per_cycle=float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format)),
         vector_or_bw_util=min(1.0, t_comp / t_total) if t_total > 0 else 0.0,
     )
 
     ledger = ThreeLevelTrafficLedger(
-        l1_logical_bytes={"Act": in_bytes, "Wgt": 0.0, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
+        l1_logical_bytes={"Act": in_bytes, "Wgt": norm_weights, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
         l3_phys_mem_rd_bytes={
-            "DDR": {"Act": ddr_rd, "Wgt": 0.0, "Out": 0.0},
-            "L1": {"Act": in_bytes, "Wgt": 0.0, "Out": ddr_wr, "Reduction": reduction_bytes},
+            "DDR": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": 0.0},
+            "L1": {"Act": in_bytes, "Wgt": norm_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
             "DDR": {"Act": 0.0, "Wgt": 0.0, "Out": ddr_wr},
-            "L1": {"Act": ddr_rd, "Wgt": 0.0, "Out": out_bytes, "Reduction": reduction_bytes},
+            "L1": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": out_bytes, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_reconciliation_terms={
             "DDR": {
-                "fused_elim": (in_bytes - ddr_rd) + (out_bytes - ddr_wr),
+                "fused_elim": (in_bytes + norm_weights - ddr_rd) + (out_bytes - ddr_wr),
                 "cache_hit": 0.0,
                 "reload": 0.0,
                 "pad_align": 0.0,
@@ -1204,7 +1220,7 @@ def _solve_non_mac_op(
         },
         l4_link_bytes={
             "DDR": ddr_tot,
-            "L1": in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+            "L1": in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
             "Online_FIFO": in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0,
         },
@@ -1226,9 +1242,9 @@ def _solve_non_mac_op(
         op_type=op.op_type,
         engine=op.engine_hint.value,
         solver_mode=SolverMode.PHYSICS_STRICT,
-        is_mac_op=False,
-        t_useful_compute=0.0,
-        t_tae_executed=0.0,
+        is_mac_op=bool(attention_macs),
+        t_useful_compute=matrix_cycles,
+        t_tae_executed=matrix_cycles,
         t_prologue=0.0,
         t_steady=t_total,
         t_epilogue=0.0,
@@ -1253,16 +1269,17 @@ def _solve_non_mac_op(
         evidence_ids={"total_cycles": ev_tot.evidence_id},
     )
     mandatory_ddr_non_mac = ((in_bytes if is_external_input else historical_kv)
-                             + (out_bytes if is_external_output else 0.0))
+                             + norm_weights + (out_bytes if is_external_output else kv_write))
     res_work = {
         "compute_cycles": (elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0)
-        + attention_macs / hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16),
+        + matrix_cycles,
         "ddr_bytes": ddr_tot,
-        "l1_bytes": in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+        "l1_bytes": in_bytes + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
         "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }
-    wf_parts = {"t1": 0.0, "t2": 0.0, "t3": 0.0, "t4": 0.0, "t5": 0.0, "t6": t_total}
+    wf_parts = {key: matrix_cycles for key in ("t1", "t2", "t3", "t4", "t5")}
+    wf_parts["t6"] = t_total - matrix_cycles
     return op_res, res_work, wf_parts
 
 
@@ -1285,6 +1302,7 @@ def _solve_grouped_linear(
                          m_tokens=rows, param_count=op.k_dim * op.n_dim)
         solved[rows] = _solve_linear_physics_strict(
             expert, replace(om, op_id=expert.op_id), hw, mapping, registry, run_mode=run_mode,
+            row_alignment_per_slice=hw.tae_efficiency.m_align_slice,
             assumption_overrides=assumption_overrides, input_residency=input_residency,
             output_residency=output_residency, is_external_input=is_external_input,
             is_external_output=is_external_output, op_unresolved_tbds=op_unresolved_tbds,
@@ -1440,13 +1458,13 @@ def solve_workload(
         op_results.append(res)
         per_op_work[op.op_id] = work
 
-        if op.is_mac_op:
+        if res.is_mac_op:
             sum_t1 += wf["t1"]
             sum_t2 += wf["t2"]
             sum_t3 += wf["t3"]
             sum_t4 += wf["t4"]
             sum_t5 += wf["t5"]
-        else:
+        if not op.is_mac_op:
             sum_non_mac += wf["t6"]
 
         if res.t_total_interval is not None:

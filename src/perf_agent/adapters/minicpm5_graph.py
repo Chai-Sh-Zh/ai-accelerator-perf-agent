@@ -110,18 +110,15 @@ def build_minicpm5_graph(hw: HardwarePerformanceIR, *, batch: int = 1, sequence:
         hidden = node(branch + 'swiglu', 'swiglu', intermediate, (gate, up))
         out = linear(branch + 'down', intermediate, h, hidden)
         if layer:
+            logits = linear('router', h, t.experts, x, quant=QuantFormat.W16A16)
+            scores = node('router_sigmoid', 'sigmoid', t.experts, (logits,), elem=4)
+            biased = node('router_bias', 'bias_add', t.experts, (scores,), elem=4)
             if fuse_router:
-                logits = linear('router', h, t.experts, x, quant=QuantFormat.W16A16)
-                scores = node('fused_router_scores', 'sigmoid_bias', t.experts, (logits,), elem=4)
-                indices = node('router_topk', 'topk_unsorted', t.top_k, (scores,),
+                indices = node('router_topk', 'topk_unsorted', t.top_k, (biased,),
                                engine=EngineType.RVV, elem=4)
                 scales = node('fused_router_weights', 'gather_normalize_scale', t.top_k,
-                              (logits, indices), elem=4)
+                              (scores, indices), elem=4)
             else:
-                logits = linear('router', h, t.experts, x, quant=QuantFormat.W16A16)
-                groups = node('router_group_select', 'router_group_select', t.experts, (logits,), elem=4)
-                scores = node('router_sigmoid', 'sigmoid', t.experts, (groups,), elem=4)
-                biased = node('router_bias', 'bias_add', t.experts, (scores,), elem=4)
                 indices = node('router_topk', 'topk_unsorted', t.top_k, (biased,), engine=EngineType.RVV, elem=4)
                 weights = node('router_gather', 'gather_unbiased', t.top_k, (scores, indices), elem=4)
                 norm = node('router_norm', 'normalize', t.top_k, (weights,), elem=4)

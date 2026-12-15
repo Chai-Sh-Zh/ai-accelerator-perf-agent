@@ -72,6 +72,8 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     result['result_verdict'] = ('COMPLETE' if not result['unresolved_items']
                                 and all(report['result_verdict'] == 'COMPLETE'
                                         for report in prediction_runs) else 'PARTIAL')
+    if any(report["result_verdict"] == "INVALID" for report in prediction_runs):
+        result["result_verdict"] = "INVALID"
     formal = next(report["formal_artifacts"] for report in prediction_runs if report["slice"] == "prefill_unfused")
     workload = {"model": "openbmb/MiniCPM5-15B-A2.5B", "topology": t,
                 "config_hash": t.config_hash, "total_parameters": t.parameter_groups(),
