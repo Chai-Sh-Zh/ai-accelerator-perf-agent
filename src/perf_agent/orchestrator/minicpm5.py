@@ -98,10 +98,18 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     for name, content in {"summary.md": summary, "analysis.html": html}.items():
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
-    for artifact in sorted(output_dir.rglob("*")):
-        if (artifact.is_file() and artifact != output_dir / "inventory_manifest.json"
-                and artifact.suffix in {".json", ".html", ".md"}):
-            hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
+    for report in prediction_runs:
+        for filename, content in report['formal_artifacts'].items():
+            name = f"predictions/{report['slice']}/{filename}"
+            hashes[name] = sha256_bytes(content.encode())
+    if include_linear_diagnostics:
+        for case in ('qkv_unfused', 'qkv_fused'):
+            for filename in formal:
+                artifact = output_dir / 'linear_diagnostics' / case / filename
+                hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
+    delivery = canonical_json(result)
+    (output_dir / 'delivery.json').write_text(delivery, encoding='utf-8')
+    hashes['delivery.json'] = sha256_bytes(delivery.encode())
     (output_dir / "inventory_manifest.json").write_text(formal["run_manifest.json"], encoding="utf-8")
     schema_artifacts = {"workload_ir": "workload_ir.json",
                         "hardware_performance_ir": "hardware_inventory.json",
@@ -140,9 +148,9 @@ def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
                                         chunk_size=chunk_size if past == 0 else None,
                                         fusion_mask_7bit=fusion_mask)
         operator_mappings = tuple(OperatorMapping(
-            op_id=op.op_id,
+            op_id=op.op_id, assigned_engine=op.engine_hint,
             online_fifo_fusion=(OnlineFifoFusionConfig(enabled=True, microblock_bytes=256)
-                                if op.op_type == "packed_swiglu" else OnlineFifoFusionConfig()),
+                                if fusion_mask[5] and op.op_id.endswith(".experts_gate_up") else OnlineFifoFusionConfig()),
         ) for op in workload.operators)
         mapping = MappingIR(mapping_id=f"minicpm5_{name}", enable_auto_retile=True,
                             fusion_mask_7bit=fusion_mask, operator_mappings=operator_mappings)

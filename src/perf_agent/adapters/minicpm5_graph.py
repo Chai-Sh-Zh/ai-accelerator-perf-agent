@@ -182,6 +182,9 @@ def build_minicpm5_graph(hw: HardwarePerformanceIR, *, batch: int = 1, sequence:
     for edge in edges:
         source = op_by_id[edge.src_op]
         destination = op_by_id[edge.dst_op]
+        if destination.op_type == "packed_swiglu" and source.engine_hint == EngineType.TAE:
+            staged_edges.append(replace(edge, residency_state=ResidencyState.FUSED_ONLINE_FIFO))
+            continue
         if EngineType.TRANS not in {source.engine_hint, destination.engine_hint}:
             staged_edges.append(edge)
             continue

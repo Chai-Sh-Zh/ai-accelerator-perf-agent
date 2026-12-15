@@ -73,13 +73,25 @@ def compare_overlap(repository: Path) -> dict[str, object]:
     rows = []
     for (m, k, n), measurement in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
         workload = make_q_gate_proj_workload(seq_len=m, k_dim=k, n_dim=n)
-        cycles = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
-                                 assumption_overrides={}, registry=EvidenceRegistry()).total_cycles
+        solutions = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
+                                 assumption_overrides={}, registry=EvidenceRegistry())
                   for policy in (mapping, aligned)]
+        cycles = [solution.total_cycles for solution in solutions]
+        op = solutions[1].operator_results[0]
         oracle = measurement['total_cycles']
         residual = abs(cycles[1] - oracle) / oracle
         rows.append({'shape_mkn': [m, k, n], 'native_cycles': cycles[0], 'aligned_cycles': cycles[1],
-                     'reference_cycles': oracle, 'reference_metrics': measurement, 'unexplained_residual': residual, 'passed': residual <= 0.02})
+                     'reference_cycles': oracle, 'reference_metrics': measurement,
+                     'input_diff': {'macs_delta': m * k * n - measurement['macs'],
+                                    'native_core_peak': op.dual_mac_util.core_tae_peak_macs_per_cycle,
+                                    'reference_effective_ideal_peak': measurement['macs'] / measurement['ideal_cycles']},
+                     'definition_diff': {'aligned_ddr_read_minus_reference_bytes': op.ddr_read_bytes - measurement['ddr_read_bytes'],
+                                         'aligned_ddr_write_minus_reference_bytes': op.ddr_write_bytes - measurement['ddr_write_bytes'],
+                                         'aligned_compute_issue_cycles': op.t_tae_executed,
+                                         'reference_tae_task_cycles': measurement['tae_cycles']},
+                     'native_only_terms': {'combined_ablation_delta_cycles': cycles[0] - cycles[1]},
+                     'unexplained_delta_cycles': cycles[1] - oracle,
+                     'unexplained_residual': residual, 'passed': residual <= 0.02})
     return {'profile': hw.profile_id, 'input_diff': {'shape_and_precision': 'shared W4A16 raw'},
             'definition_diff': {'native': 'tile pipeline total_cycles', 'reference': 'legacy T_critical'},
             'native_only_terms': {'aligned_switches': switches}, 'cases': rows,
