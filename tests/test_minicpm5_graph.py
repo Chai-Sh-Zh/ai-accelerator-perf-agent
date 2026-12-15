@@ -12,6 +12,32 @@ from perf_agent.ir.schema_validator import load_ir_schema, validate_against_sche
 
 
 class MiniCPM5GraphTests(unittest.TestCase):
+    def test_grouped_linear_reads_each_nonempty_expert(self):
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw, sequence=1)
+        grouped = next(op for op in graph.operators if op.op_type == 'grouped_linear')
+        result = solve_workload(
+            workload=replace(graph, operators=(grouped,), edges=()), hw=hw,
+            mapping=MappingIR(mapping_id='grouped'), run_mode=RunMode.SCENARIO,
+            assumption_overrides={'w4a16_g128_block_quant_restriction': False},
+            registry=EvidenceRegistry(),
+        ).operator_results[0]
+        self.assertEqual(result.dual_mac_util.useful_macs, grouped.useful_macs)
+        self.assertGreaterEqual(result.ddr_read_bytes,
+                                16 * grouped.k_dim * grouped.n_dim * 0.515625)
+
+    def test_views_do_not_execute_or_transfer(self):
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw)
+        views = tuple(op for op in graph.operators if op.op_type in {'split_view', 'last_token_view'})
+        result = solve_workload(
+            workload=replace(graph, operators=views, edges=()), hw=hw,
+            mapping=MappingIR(mapping_id='views'), run_mode=RunMode.SCENARIO,
+            assumption_overrides={}, registry=EvidenceRegistry(),
+        )
+        self.assertEqual(result.total_cycles, 0)
+        self.assertTrue(all(op.ddr_total_bytes == 0 for op in result.operator_results))
+
     def test_attention_matrix_work_and_historical_kv(self):
         hw = load_hardware_performance_ir()
         for sequence, past in ((4096, 0), (1, 4096)):

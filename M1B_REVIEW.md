@@ -95,3 +95,25 @@ ruff check src tests
 Gerrit SSH 的 ai_soc/arch_model HEAD 为 ee3b5815c2eb3ed976cd607b5b9f510a8fea3d5b。独立干净检出运行 audit/run_checks.sh，257/257 通过。通过 minicpm5 --reference-dir 指定该检出后，夹具用 Node 加载 engine/arch_engine.ts，与 Python solve_workload 的 everest_rtl_2slice 结果逐项比较。
 
 本轮选定 4 档 M（16、64、128、256）与 4 种 MiniCPM5 投影的笛卡尔积作为固定 16 例。每例原生、关闭描述符/DDR 延迟/L1 效率/启动收尾后的原生、参考 T_critical 三组周期分别记录。实际 0/16 达到 2% 门槛，最大残差 125%。参考版本可用，求解定义与硬件配置的进一步对齐仍是验收阻塞。线性诊断现在以实际执行直方图构造 MoESpec，并将其交给 Gate 2。
+
+## 完整图执行链路复核（740a794 后）
+
+- 完整异构逻辑 DAG 已生成，覆盖 Attention、Norm、Add、RoPE、Gate、SwiGLU、Router 链和显式数据流边。完整静态参数守恒与 Draft 2020-12 workload schema 通过。
+- resident_l1 决策累计同时存活的完整张量，fan-out 共享分配，超容张量降级到 materialized_ddr。算子内部 tile buffer 与跨算子驻留的联合容量预算仍需复核。
+- 多输入非 MAC 算子逐边累计读取，fan-out 输出按 tensor_id 合并写入。MAC 多输入混合驻留精确计数仍需后续处理。
+- Grouped GEMM 按非空专家直方图独立求解，重复行数复用解析结果，累计权重、填充、时延及流量。容量取专家执行峰值。期望 Coupon-Collector 与代表性直方图之间仍存在口径差异，交付不能据此宣告完全预测闭环。
+- Attention 纳入 BF16 QK/AV、精确因果三角、历史 KV 与 Split-KV 部分输出/LSE 的 L1 双腿流量。Attention 仍使用复合向量结果表示，MAC 利用率、归约计算和完整容量预算待完善。
+- minicpm5 主入口已调用正式 run_perf_analysis，为主 Prefill 和三档 B16 Decode 输出正式四大 IR、RunManifest、Jinja2 报告并经过状态机、缓存与 Gate 1–4。B16 实测四个 Gate 均通过，裁决 PARTIAL，尚有 VAE/RVV TBD。
+- 固定参考提交 ee3b5815c2eb3ed976cd607b5b9f510a8fea3d5b 已经通过 SSH 取得，干净检出位于 /tmp/m1b-arch-model-ee3b5815，257/257 基线通过。此前“参考不可用”的记录已过时。
+- Node.js 驱动已运行 16 个冻结形状并保留参考分项指标。当前消融残差全部超出 2%，最大约 125%，Tier 0 对齐仍失败。主要差异包括 SP_LEN=64 实体行填充、按 N 分片与参考 streaming 调度。必须修正物理模型及可执行消融机制。
+- 最新全量 71 项测试、ruff、git diff --check 通过。跨目录确定性测试比较正式 prediction 交付中的 JSON/HTML/Markdown，顶层哈希覆盖这些内容。
+
+### 当前阻塞验收项
+
+1. 七位融合 F1–F7 的真实物理开关和全开/全关对照仍未实现。
+2. 完整 128 步 Decode 正式预测仍未产出，当前逐步解析下界与正式单步预测分开存在。
+3. RVV parametric_excluded、VAE 参数与运行假设治理仍需对齐冻结验收场景。
+4. Attention 复合 MAC 表达、Embedding 查表和 view 零拷贝、跨算子/算子内联合容量以及期望/代表路由口径仍需审查修复。
+5. Tier 0 全部 16 算子必须达到残差 <=2%。
+
+以上仍属于 M1b 范围，整体验收保持 FAIL。

@@ -90,7 +90,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
 def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR) -> list[dict[str, object]]:
     """Deliver typed full-graph runs through the normal state machine and store."""
     reports = []
-    cases = [("prefill", 1, 4096, 0, 1.0)]
+    cases = [("prefill", 1, 4096, 0, 1.0), ("decode_first", 1, 1, 4096, 1.0)]
     cases.extend((f"batch16_alpha_{alpha:g}", 16, 1, 4096, alpha)
                  for alpha in (1.0, 2.0, 3.5))
     for name, batch, sequence, past, alpha in cases:

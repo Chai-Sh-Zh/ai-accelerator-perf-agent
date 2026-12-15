@@ -1009,6 +1009,7 @@ def _solve_non_mac_op(
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
     elems = float(op.vector_elements or (op.m_tokens * op.n_dim))
+    is_view = op.op_type in {"split_view", "last_token_view"}
     in_bytes = elems * op.act_bytes_per_elem
     out_bytes = elems * op.out_bytes_per_elem
 
@@ -1043,6 +1044,10 @@ def _solve_non_mac_op(
         if op.op_type == "split_kv_attention":
             # FP32 partial output and two LSE statistics per query head.
             reduction_bytes = workload.batch_size * (op.n_dim // 128) * 130 * 4 * cfg.num_slices
+    if is_view:
+        # Views carry dependency metadata and alias the source allocation.
+        # Consumers account for their actual reads.
+        elems = in_bytes = out_bytes = ddr_rd = ddr_wr = 0.0
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
