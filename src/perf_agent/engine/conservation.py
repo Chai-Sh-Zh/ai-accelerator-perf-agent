@@ -95,7 +95,15 @@ class ConservationValidator:
         if workload.moe_spec is not None:
             moe_ok, moe_detail = _check_moe_three_stage(workload.moe_spec, hw.configured_spec.num_slices)
         else:
-            moe_ok, moe_detail = True, "Non-MoE workload; MoE 3-stage conservation trivially satisfied."
+            has_moe = any(
+                op.op_type in {"grouped_linear", "dispatch", "weighted_scatter_add", "packed_swiglu"}
+                for op in workload.operators
+            )
+            moe_ok = not has_moe
+            moe_detail = (
+                "MoE operators require an explicit three-stage token specification."
+                if has_moe else "Non-MoE workload; MoE 3-stage conservation trivially satisfied."
+            )
         checks.append(
             ConservationCheckItem(
                 check_id="GATE2_2_MOE_3STAGE",

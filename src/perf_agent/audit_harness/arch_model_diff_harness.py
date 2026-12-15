@@ -71,14 +71,15 @@ def compare_overlap(repository: Path) -> dict[str, object]:
                     enable_l1_efficiency=False, enable_op_startup_teardown=False)
     aligned = replace(mapping, mapping_id='tier0_aligned', **switches)
     rows = []
-    for (m, k, n), oracle in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
+    for (m, k, n), measurement in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
         workload = make_q_gate_proj_workload(seq_len=m, k_dim=k, n_dim=n)
         cycles = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
                                  assumption_overrides={}, registry=EvidenceRegistry()).total_cycles
                   for policy in (mapping, aligned)]
+        oracle = measurement['total_cycles']
         residual = abs(cycles[1] - oracle) / oracle
         rows.append({'shape_mkn': [m, k, n], 'native_cycles': cycles[0], 'aligned_cycles': cycles[1],
-                     'reference_cycles': oracle, 'unexplained_residual': residual, 'passed': residual <= 0.02})
+                     'reference_cycles': oracle, 'reference_metrics': measurement, 'unexplained_residual': residual, 'passed': residual <= 0.02})
     return {'profile': hw.profile_id, 'input_diff': {'shape_and_precision': 'shared W4A16 raw'},
             'definition_diff': {'native': 'tile pipeline total_cycles', 'reference': 'legacy T_critical'},
             'native_only_terms': {'aligned_switches': switches}, 'cases': rows,

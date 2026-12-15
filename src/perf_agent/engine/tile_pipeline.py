@@ -37,7 +37,7 @@ from perf_agent.ir.tbd import (
     TBD_ITEM_TO_OVERRIDE_KEY,
     resolve_operator_tbd_item_ids,
 )
-from perf_agent.ir.workload import OperatorNode, WorkloadIR
+from perf_agent.ir.workload import OperatorNode, TensorEdge, WorkloadIR
 
 
 @dataclass(frozen=True)
@@ -1001,6 +1001,8 @@ def _solve_non_mac_op(
     is_external_input: bool = True,
     is_external_output: bool = True,
     op_unresolved_tbds: frozenset[str] | None = None,
+    input_edges: tuple[TensorEdge, ...] = (),
+    output_edges: tuple[TensorEdge, ...] = (),
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
@@ -1010,6 +1012,18 @@ def _solve_non_mac_op(
 
     ddr_rd = in_bytes if input_residency == ResidencyState.MATERIALIZED_DDR else 0.0
     ddr_wr = out_bytes if output_residency == ResidencyState.MATERIALIZED_DDR else 0.0
+    if input_edges:
+        in_bytes = sum(edge.logical_bytes for edge in input_edges)
+        ddr_rd = sum(edge.logical_bytes for edge in input_edges
+                     if edge.residency_state == ResidencyState.MATERIALIZED_DDR)
+    if output_edges:
+        # Each output tensor is written once even when several consumers read it.
+        tensors = {}
+        for edge in output_edges:
+            tensors.setdefault(edge.tensor_id, []).append(edge)
+        out_bytes = sum(max(edge.logical_bytes for edge in group) for group in tensors.values())
+        ddr_wr = sum(max(edge.logical_bytes for edge in group) for group in tensors.values()
+                     if any(edge.residency_state == ResidencyState.MATERIALIZED_DDR for edge in group))
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1201,8 +1215,21 @@ def solve_workload(
     active_tbd_item_ids: frozenset[str] | None = None,
 ) -> SubgraphSolveOutput:
     """Solve all operators in a WorkloadIR and assemble aggregate metrics, lower bounds, and waterfall components."""
-    in_edge_map = {e.dst_op: e.residency_state for e in workload.edges}
-    out_edge_map = {e.src_op: e.residency_state for e in workload.edges}
+    in_edges: dict[str, list[TensorEdge]] = {}
+    out_edges: dict[str, list[TensorEdge]] = {}
+    for edge in workload.edges:
+        in_edges.setdefault(edge.dst_op, []).append(edge)
+        out_edges.setdefault(edge.src_op, []).append(edge)
+
+    def residency(edges: list[TensorEdge]) -> ResidencyState:
+        # Any materialized dependency requires a DDR path. Preserve the stricter
+        # storage policy independently of the order in which edges were supplied.
+        states = {edge.residency_state for edge in edges}
+        if not states or ResidencyState.MATERIALIZED_DDR in states:
+            return ResidencyState.MATERIALIZED_DDR
+        if ResidencyState.RESIDENT_L1 in states:
+            return ResidencyState.RESIDENT_L1
+        return ResidencyState.FUSED_ONLINE_FIFO
     dst_ops = {e.dst_op for e in workload.edges}
     src_ops = {e.src_op for e in workload.edges}
 
@@ -1221,8 +1248,8 @@ def solve_workload(
 
     for op in workload.operators:
         om = mapping.mapping_for(op.op_id)
-        in_res = in_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
-        out_res = out_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
+        in_res = residency(in_edges.get(op.op_id, []))
+        out_res = residency(out_edges.get(op.op_id, []))
         is_ext_in = op.op_id not in dst_ops
         is_ext_out = op.op_id not in src_ops
         op_unresolved_tbds = _effective_unresolved_tbds(
@@ -1266,6 +1293,8 @@ def solve_workload(
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
                 op_unresolved_tbds=op_unresolved_tbds,
+                input_edges=tuple(in_edges.get(op.op_id, ())),
+                output_edges=tuple(out_edges.get(op.op_id, ())),
             )
 
         op_results.append(res)

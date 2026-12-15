@@ -3,6 +3,7 @@ from html import escape
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+from perf_agent.adapters.minicpm5_graph import build_minicpm5_graph
 from perf_agent.adapters.model_topology_adapter import build_linear_workload, load_minicpm5_topology
 from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.engine.moe_attention import decode_sequence, decode_step, prefill_bound
@@ -45,10 +46,14 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
                 "static_weight_bytes": t.weight_bytes(),
                 "active_weight_bytes": t.weight_bytes(active=True),
                 "batch": 1, "sequence": 4096, "initial_context": 4096, "output_tokens": 128}
-    artifacts = {"workload_inventory.json": workload, "hardware_inventory.json": hw,
+    artifacts = {"workload_ir.json": build_minicpm5_graph(hw),
+                 "workload_inventory.json": workload, "hardware_inventory.json": hw,
                  "mapping_inventory.json": {"status": "PENDING", "requested_fusion_masks": ["1111111", "0000000"],
                                      "residency_policy": "resident_l1 with materialized_ddr overflow"},
                  "analytical_inventory.json": result}
+    for alpha in (1.0, 2.0, 3.5):
+        artifacts[f"batch16_alpha_{alpha:g}_workload_ir.json"] = build_minicpm5_graph(
+            hw, batch=16, sequence=1, past=4096, alpha=alpha)
     output_dir.mkdir(parents=True, exist_ok=True)
     hashes = {}
     for name, payload in artifacts.items():

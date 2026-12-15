@@ -57,7 +57,7 @@ class MiniCPM5Tests(unittest.TestCase):
             deliver_minicpm5(Path(first))
             deliver_minicpm5(Path(second))
             self.assertTrue((Path(first) / "inventory_manifest.json").exists())
-            self.assertFalse((Path(first) / "workload_ir.json").exists())
+            self.assertTrue((Path(first) / "workload_ir.json").is_file())
             for artifact in Path(first).iterdir():
                 self.assertEqual(artifact.read_bytes(), (Path(second) / artifact.name).read_bytes())
 
