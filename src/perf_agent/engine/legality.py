@@ -133,6 +133,33 @@ def compute_op_buffer_footprint(
     )
 
 
+def is_minicpm5_full_graph(workload: WorkloadIR) -> bool:
+    """Recognize full model scope independently of its user-selected name."""
+    has_matrix = any(op.is_mac_op for op in workload.operators)
+    has_model_structure = any(
+        op.op_id.startswith("layer_") and not op.is_mac_op
+        and op.op_type not in {"split_view", "last_token_view"}
+        for op in workload.operators)
+    return len(workload.operators) > 1 and has_matrix and has_model_structure
+
+
+def minicpm5_graph_errors(workload: WorkloadIR, hw: HardwarePerformanceIR,
+                          mask: tuple[bool, ...]) -> list[str]:
+    if not is_minicpm5_full_graph(workload):
+        return []
+    from perf_agent.adapters.minicpm5_graph import build_minicpm5_graph
+
+    expected = build_minicpm5_graph(
+        hw, batch=workload.batch_size, sequence=workload.seq_len, past=workload.kv_len,
+        alpha=workload.moe_spec.skew_alpha if workload.moe_spec else 1.0,
+        fusion_mask_7bit=mask)
+    errors = []
+    for field in ("source_id", "config_hash", "expected_total_params", "operators", "edges"):
+        if getattr(workload, field) != getattr(expected, field):
+            errors.append(f"Frozen MiniCPM5 {field} differs from the topology contract")
+    return errors
+
+
 class LegalityChecker:
     """Mechanically enforces all Gate 4 Delta_legal hardware invariants (Section 4.2)."""
 
@@ -151,6 +178,41 @@ class LegalityChecker:
     ) -> LegalityResult:
         cfg = hw.configured_spec
         diags: list[ConstraintDiagnostic] = []
+        for message in minicpm5_graph_errors(workload, hw, mapping.fusion_mask_7bit):
+            diags.append(ConstraintDiagnostic(code="MINICPM5_GRAPH_CONTRACT", subsystem="Graph", observed="mismatch", limit="frozen topology",
+                                             message=message))
+        from perf_agent.engine.conservation import _check_moe_three_stage
+
+        has_moe = any(op.op_type == "grouped_linear" for op in workload.operators)
+        if has_moe:
+            ok, detail = (_check_moe_three_stage(workload.moe_spec, cfg.num_slices)
+                          if workload.moe_spec else (False, "Missing MoE specification"))
+            if workload.moe_spec and workload.moe_spec.m_align_slice != hw.tae_efficiency.m_align_slice:
+                ok, detail = False, "MoE alignment differs from hardware"
+            if not ok:
+                diags.append(ConstraintDiagnostic(code="MOE_CONTRACT", subsystem="MoE", observed="invalid", limit="conserved", message=detail))
+        for edge in workload.edges:
+            if edge.residency_state != ResidencyState.FUSED_ONLINE_FIFO:
+                continue
+            producer = mapping.mapping_for(edge.src_op)
+            consumer = mapping.mapping_for(edge.dst_op)
+            if (not producer.online_fifo_fusion.enabled
+                    or producer.assigned_engine != EngineType.TAE
+                    or consumer.assigned_engine != EngineType.VAE):
+                diags.append(ConstraintDiagnostic(code="ONLINE_FIFO_MAPPING", subsystem="Online_FIFO", observed="mismatch", limit="matching endpoints",
+                                                 message=f"FIFO mapping disagrees with {edge.edge_id}"))
+        for op in workload.operators:
+            om = mapping.mapping_for(op.op_id)
+            if om.online_fifo_fusion.enabled and not any(
+                    e.src_op == op.op_id and e.residency_state == ResidencyState.FUSED_ONLINE_FIFO
+                    for e in workload.edges):
+                diags.append(ConstraintDiagnostic(code="ONLINE_FIFO_MAPPING", subsystem="Online_FIFO", observed="mismatch", limit="matching endpoints",
+                                                 message=f"FIFO output edge missing for {op.op_id}"))
+            if op.op_type == "grouped_linear" or op.op_id.endswith((".shared_gate", ".shared_up", ".shared_down")):
+                alignment = cfg.num_slices * hw.tae_efficiency.m_align_slice
+                if om.s_tile and om.s_tile < op.m_tokens and om.s_tile % alignment:
+                    diags.append(ConstraintDiagnostic(code="EXPERT_TILE_ALIGNMENT", subsystem="Tiling", observed=om.s_tile, limit=alignment,
+                                                     message="Expert S tile splits hardware rows", op_id=op.op_id))
         total_ddr_bytes = workload.extra_ddr_footprint_bytes
         enforce_w4a16_g128_block_quant = (
             run_mode == RunMode.SCENARIO

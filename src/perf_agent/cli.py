@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic AI accelerator performance modeling CLI (Phase 1A)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    minicpm = sub.add_parser("minicpm5", help="Export M1b analytical inventory and lower bounds (PARTIAL)")
+    minicpm = sub.add_parser("minicpm5", help="Export the M1b prediction series, evidence and lower bounds")
     minicpm.add_argument("--out-dir", type=Path, required=True)
     minicpm.add_argument("--reference-dir", type=Path, help="Optional pinned arch_model checkout")
     minicpm.add_argument("--linear-diagnostics", action="store_true", help="Run typed linear subset diagnostics")
@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                                   chunk_size=args.chunk_size,
                                   assumption_overrides=_parse_overrides(args.override))
         print(json.dumps({"verdict": result["result_verdict"], "out_dir": str(args.out_dir)}))
-        return 1 if result["result_verdict"] == "INVALID" else 0
+        return 0 if result["result_verdict"] in {"COMPLETE", "PARTIAL"} else 1
 
     if args.command == "verify-hw-cfg":
         hw_ir = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)

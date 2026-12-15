@@ -604,7 +604,8 @@ def _solve_linear_physics_strict(
                 )
                 b_tile_ddr = b_ddr_rd_next + b_ddr_wr_prev
                 b_mdma_l1_rd_tile = b_mdma_rd_tile * l1_wgt_fanout
-                b_tile_l1 = b_ddr_rd_next + b_mdma_l1_rd_tile + b_odma_wr_tile + b_ddr_wr_prev
+                b_tile_l1 = (b_ddr_rd_next + b_mdma_l1_rd_tile + b_ddr_wr_prev
+                             + (0.0 if om.online_fifo_fusion.enabled else b_odma_wr_tile))
 
                 total_ddr_rd += b_ddr_rd_next
                 total_ddr_wr += b_ddr_wr_prev
@@ -837,6 +838,7 @@ def _solve_linear_physics_strict(
                 op_unresolved_tbds=resolved_tbds,
                 _mac_core_override=576.0,
                 _suppress_interval=True,
+                row_alignment_per_slice=row_alignment_per_slice,
             )
             candidate_totals.append(opt_res.t_total)
         if bq_unresolved:
@@ -862,6 +864,7 @@ def _solve_linear_physics_strict(
                 is_external_output=is_external_output,
                 op_unresolved_tbds=resolved_tbds,
                 _suppress_interval=True,
+                row_alignment_per_slice=row_alignment_per_slice,
             )
             candidate_totals.append(restricted_res.t_total)
         t_interval = IntervalBound(
@@ -1061,7 +1064,7 @@ def _solve_non_mac_op(
         # in parameter scope without becoming per-request memory traffic.
         in_bytes = op.m_tokens * op.n_dim * op.quant_format.weight_bytes_per_param
         ddr_rd = in_bytes
-    norm_weights = (op.param_count * op.quant_format.weight_bytes_per_param
+    norm_weights = ((op.param_count if op.param_count is not None else op.n_dim) * op.quant_format.weight_bytes_per_param
                     if op.op_type in {"rmsnorm", "residual_add_rmsnorm"} else 0.0)
     kv_write = 0.0
     if op.op_type in {"kv_append", "rope_kv_append"}:
@@ -1180,7 +1183,7 @@ def _solve_non_mac_op(
         matrix_cycles,
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
-        (in_bytes + out_bytes + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
+        (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
     t_total = max(t_comp, t_ddr, t_l1, t_overlap_lb)
     if interval_param is not None and t_low_comp is not None and t_high_comp is not None:
@@ -1204,7 +1207,7 @@ def _solve_non_mac_op(
         executed_padded_macs=attention_macs,
         engine_peak_macs_per_cycle=matrix_peak if attention_macs else 0.0,
         core_tae_peak_macs_per_cycle=float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format)),
-        vector_or_bw_util=min(1.0, t_comp / t_total) if t_total > 0 else 0.0,
+        vector_or_bw_util=min(1.0, (t_comp - matrix_cycles) / t_total) if t_total > 0 else 0.0,
     )
 
     ledger = ThreeLevelTrafficLedger(
@@ -1232,7 +1235,7 @@ def _solve_non_mac_op(
             "DDR": ddr_tot,
             "L1": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
-            "Online_FIFO": in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0,
+            "Online_FIFO": fifo_input,
         },
     )
 
@@ -1258,7 +1261,7 @@ def _solve_non_mac_op(
         t_prologue=0.0,
         t_steady=t_total,
         t_epilogue=0.0,
-        t_unhidden=t_total,
+        t_unhidden=t_total - matrix_cycles,
         t_total=t_total,
         t_overlap_lb=t_overlap_lb,
         ddr_read_bytes=ddr_rd,
@@ -1284,8 +1287,8 @@ def _solve_non_mac_op(
     mandatory_ddr_non_mac = ((in_bytes if is_external_input else historical_kv)
                              + norm_weights + (out_bytes if is_external_output else kv_write))
     res_work = {
-        "compute_cycles": (elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0)
-        + matrix_cycles,
+        "compute_cycles": max(elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0, matrix_cycles),
+        "useful_matrix_cycles": matrix_cycles,
         "ddr_bytes": ddr_tot,
         "l1_bytes": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
@@ -1405,8 +1408,6 @@ def solve_workload(
     sum_t4 = 0.0
     sum_t5 = 0.0
     sum_non_mac = 0.0
-    sum_low = 0.0
-    sum_high = 0.0
     has_interval = False
 
     for op in workload.operators:
@@ -1449,6 +1450,8 @@ def solve_workload(
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
                 op_unresolved_tbds=op_unresolved_tbds,
+                row_alignment_per_slice=(hw.tae_efficiency.m_align_slice
+                                         if op.op_id.endswith((".shared_gate", ".shared_up", ".shared_down")) else 1),
             )
         else:
             res, work, wf = _solve_non_mac_op(
@@ -1482,13 +1485,10 @@ def solve_workload(
 
         if res.t_total_interval is not None:
             has_interval = True
-            sum_low += res.t_total_interval.low
-            sum_high += res.t_total_interval.high
-        else:
-            sum_low += res.t_total
-            sum_high += res.t_total
 
-    total_cycles = sum(r.t_total for r in op_results)
+    total_cycles = math.fsum(r.t_total for r in op_results)
+    sum_low = math.fsum(r.t_total_interval.low if r.t_total_interval else r.t_total for r in op_results)
+    sum_high = math.fsum(r.t_total_interval.high if r.t_total_interval else r.t_total for r in op_results)
     # 1 GHz => 1e6 cycles = 1 ms
     total_time_ms = total_cycles / (hw.configured_spec.clock_ghz * 1e6)
 

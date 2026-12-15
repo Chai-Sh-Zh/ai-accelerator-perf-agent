@@ -1,4 +1,5 @@
 """Regression checks for frozen topology and theoretical Level 1 accounting."""
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,7 +60,7 @@ class MiniCPM5Tests(unittest.TestCase):
             steps = prediction["steps"]
             self.assertEqual([step["context"] for step in steps], list(range(4097, 4225)))
             self.assertTrue(all(step["gates_passed"] for step in steps))
-            self.assertEqual(sum(step["cycles"] for step in steps), prediction["total_cycles"])
+            self.assertEqual(math.fsum(step["cycles"] for step in steps), prediction["total_cycles"])
             deliver_minicpm5(Path(second))
             self.assertTrue((Path(first) / "inventory_manifest.json").exists())
             self.assertTrue((Path(first) / "workload_ir.json").is_file())

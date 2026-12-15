@@ -3,110 +3,157 @@
   "$id": "https://ai-accelerator-perf-agent.local/schemas/result_evidence_ir.schema.json",
   "title": "ResultEvidenceIR",
   "description": "Result & Evidence IR schema (Section 4.4).",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "run_id",
-    "result_verdict",
-    "run_mode",
-    "solver_mode",
-    "scenario_watermark",
-    "optimality_level",
-    "coverage_tag",
-    "total_cycles",
-    "total_time_ms",
-    "total_cycles_interval",
-    "aggregate_mac_util",
-    "lower_bounds",
-    "operator_results",
-    "waterfall_7step",
-    "waterfall_additive",
-    "counterfactual_sensitivity",
-    "counterfactual_additive",
-    "primary_bottleneck",
-    "recommended_profiling_counters",
-    "conservation_report",
-    "legality_diagnostics",
-    "unresolved_items",
-    "missing_inputs_checklist",
-    "assumption_overrides",
-    "gate_results",
-    "narrative",
-    "evidence_records",
-    "state_trace"
-  ],
-  "properties": {
-    "run_id": { "type": "string", "minLength": 1 },
-    "result_verdict": {
-      "type": "string",
-      "enum": ["COMPLETE", "PARTIAL", "INVALID", "FAILED", "CANCELLED"]
-    },
-    "run_mode": { "type": "string", "enum": ["official", "scenario"] },
-    "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
-    "scenario_watermark": { "type": "boolean" },
-    "optimality_level": {
-      "type": "string",
-      "enum": ["EXACT_GLOBAL", "EXACT_WITHIN_SUBSPACE", "HEURISTIC_BEST_FOUND", "SINGLE_POLICY"]
-    },
-    "coverage_tag": { "$ref": "#/$defs/CoverageTag" },
-    "total_cycles": { "type": "number", "minimum": 0 },
-    "total_time_ms": { "type": "number", "minimum": 0 },
-    "total_cycles_interval": {
-      "anyOf": [
-        { "type": "null" },
-        { "$ref": "#/$defs/IntervalBound" }
-      ]
-    },
-    "aggregate_mac_util": { "$ref": "#/$defs/DualMacUtilization" },
-    "lower_bounds": { "$ref": "#/$defs/LowerBoundBreakdown" },
-    "operator_results": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/OperatorResult" }
-    },
-    "waterfall_7step": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/WaterfallStep" }
-    },
-    "waterfall_additive": { "type": "boolean" },
-    "counterfactual_sensitivity": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/CounterfactualSensitivityItem" }
-    },
-    "counterfactual_additive": { "type": "boolean" },
-    "primary_bottleneck": { "$ref": "#/$defs/BottleneckLabel" },
-    "recommended_profiling_counters": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/ProfilingCounterRec" }
-    },
-    "conservation_report": { "$ref": "#/$defs/ConservationReport" },
-    "legality_diagnostics": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/ConstraintDiagnostic" }
-    },
-    "unresolved_items": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/UnresolvedItem" }
-    },
-    "missing_inputs_checklist": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "assumption_overrides": { "type": "object" },
-    "gate_results": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/GateCheckResult" }
-    },
-    "narrative": { "$ref": "#/$defs/NarrativePayload" },
-    "evidence_records": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/EvidenceRecord" }
-    },
-    "state_trace": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/StateTransitionRecord" }
+  "oneOf": [
+    { "$ref": "#/$defs/ResultDocument" },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["run_id", "result_verdict", "run_mode", "scenario_watermark", "assumption_overrides",
+                   "unresolved_items", "coverage_tag_distribution", "slices", "decode_totals", "tier0_status"],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "result_verdict": { "enum": ["COMPLETE", "PARTIAL", "INVALID", "FAILED"] },
+        "run_mode": { "enum": ["official", "scenario"] },
+        "scenario_watermark": { "type": "boolean" },
+        "assumption_overrides": { "type": "object" },
+        "unresolved_items": { "type": "array", "items": { "type": "string" } },
+        "coverage_tag_distribution": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+        "tier0_status": { "type": "string" },
+        "decode_totals": {
+          "type": "object", "required": ["0000000", "1111111"],
+          "additionalProperties": {
+            "type": "object", "required": ["total_cycles", "total_cycles_interval", "successful_steps"],
+            "properties": {
+              "total_cycles": { "type": ["number", "null"], "minimum": 0 },
+              "total_cycles_interval": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/IntervalBound" }] },
+              "successful_steps": { "type": "integer", "minimum": 0, "maximum": 128 }
+            }
+          }
+        },
+        "slices": {
+          "type": "array", "items": {
+            "type": "object",
+            "required": ["slice", "run_id", "evidence_path", "mask", "cycles", "result_verdict",
+                         "gates_passed", "gate_results", "total_cycles_interval"],
+            "properties": {
+              "slice": { "type": "string" }, "run_id": { "type": "string" },
+              "evidence_path": { "type": "string" }, "mask": { "enum": ["0000000", "1111111"] },
+              "cycles": { "type": ["number", "null"], "minimum": 0 },
+              "result_verdict": { "enum": ["COMPLETE", "PARTIAL", "INVALID", "FAILED", "CANCELLED"] },
+              "gates_passed": { "type": "boolean" },
+              "gate_results": { "type": "array", "items": { "$ref": "#/$defs/GateCheckResult" } },
+              "total_cycles_interval": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/IntervalBound" }] }
+            }
+          }
+        }
+      }
     }
-  },
+  ],
   "$defs": {
+    "ResultDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "result_verdict",
+        "run_mode",
+        "solver_mode",
+        "scenario_watermark",
+        "optimality_level",
+        "coverage_tag",
+        "total_cycles",
+        "total_time_ms",
+        "total_cycles_interval",
+        "aggregate_mac_util",
+        "lower_bounds",
+        "operator_results",
+        "waterfall_7step",
+        "waterfall_additive",
+        "counterfactual_sensitivity",
+        "counterfactual_additive",
+        "primary_bottleneck",
+        "recommended_profiling_counters",
+        "conservation_report",
+        "legality_diagnostics",
+        "unresolved_items",
+        "missing_inputs_checklist",
+        "assumption_overrides",
+        "gate_results",
+        "narrative",
+        "evidence_records",
+        "state_trace"
+      ],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "result_verdict": {
+          "type": "string",
+          "enum": ["COMPLETE", "PARTIAL", "INVALID", "FAILED", "CANCELLED"]
+        },
+        "run_mode": { "type": "string", "enum": ["official", "scenario"] },
+        "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
+        "scenario_watermark": { "type": "boolean" },
+        "optimality_level": {
+          "type": "string",
+          "enum": ["EXACT_GLOBAL", "EXACT_WITHIN_SUBSPACE", "HEURISTIC_BEST_FOUND", "SINGLE_POLICY"]
+        },
+        "coverage_tag": { "$ref": "#/$defs/CoverageTag" },
+        "total_cycles": { "type": "number", "minimum": 0 },
+        "total_time_ms": { "type": "number", "minimum": 0 },
+        "total_cycles_interval": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/IntervalBound" }
+          ]
+        },
+        "aggregate_mac_util": { "$ref": "#/$defs/DualMacUtilization" },
+        "lower_bounds": { "$ref": "#/$defs/LowerBoundBreakdown" },
+        "operator_results": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OperatorResult" }
+        },
+        "waterfall_7step": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WaterfallStep" }
+        },
+        "waterfall_additive": { "type": "boolean" },
+        "counterfactual_sensitivity": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CounterfactualSensitivityItem" }
+        },
+        "counterfactual_additive": { "type": "boolean" },
+        "primary_bottleneck": { "$ref": "#/$defs/BottleneckLabel" },
+        "recommended_profiling_counters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProfilingCounterRec" }
+        },
+        "conservation_report": { "$ref": "#/$defs/ConservationReport" },
+        "legality_diagnostics": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConstraintDiagnostic" }
+        },
+        "unresolved_items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UnresolvedItem" }
+        },
+        "missing_inputs_checklist": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "assumption_overrides": { "type": "object" },
+        "gate_results": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GateCheckResult" }
+        },
+        "narrative": { "$ref": "#/$defs/NarrativePayload" },
+        "evidence_records": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EvidenceRecord" }
+        },
+        "state_trace": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StateTransitionRecord" }
+        }
+      }
+    },
     "NumberOrInf": {
       "anyOf": [
         { "type": "number" },

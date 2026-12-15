@@ -54,16 +54,18 @@ OVERLAP_CASES = tuple((m, k, n) for m in (16, 64, 128, 256)
 def compare_overlap(repository: Path) -> dict[str, object]:
     """Run both engines on identical raw-W4A16 projections under the RTL profile."""
     import json
-    from dataclasses import replace
+    from dataclasses import asdict, replace
 
     from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
-    from perf_agent.engine.legality import LegalityChecker, auto_retile_mapping
-    from perf_agent.engine.tile_pipeline import solve_workload
-    from perf_agent.ir.base import EvidenceRegistry, RunMode
+    from perf_agent.engine.everest import TaskConfig, solve_task
     from perf_agent.ir.mapping import MappingIR
     from perf_agent.ir.workload import make_q_gate_proj_workload
 
-    reference = subprocess.run(['node', str(Path(__file__).with_name('overlap.mjs')), str(repository.resolve())],
+    harness = str(Path(__file__).with_name('overlap.mjs'))
+    config_output = subprocess.run(['node', harness, str(repository.resolve()), '--task-config'],
+                                   capture_output=True, text=True, check=True, timeout=30)
+    config = TaskConfig(**json.loads(config_output.stdout))
+    reference = subprocess.run(['node', harness, str(repository.resolve())],
                                input=json.dumps(OVERLAP_CASES), capture_output=True, text=True,
                                check=True, timeout=90)
     hw = load_hardware_performance_ir(profile_id='everest_rtl_2slice')
@@ -74,32 +76,34 @@ def compare_overlap(repository: Path) -> dict[str, object]:
     rows = []
     for (m, k, n), measurement in zip(OVERLAP_CASES, json.loads(reference.stdout), strict=True):
         workload = make_q_gate_proj_workload(seq_len=m, k_dim=k, n_dim=n)
-        policies = [auto_retile_mapping(workload, hw, policy)[0] for policy in (mapping, aligned)]
-        for policy in policies:
-            legality = LegalityChecker().check(workload, hw, policy)
-            if not legality.is_legal:
-                raise ValueError(f"Illegal Tier 0 mapping for {(m, k, n)}: {legality.diagnostics}")
-        solutions = [solve_workload(workload=workload, hw=hw, mapping=policy, run_mode=RunMode.SCENARIO,
-                                 assumption_overrides={}, registry=EvidenceRegistry())
-                  for policy in policies]
-        cycles = [solution.total_cycles for solution in solutions]
-        op = solutions[1].operator_results[0]
+        solutions = [solve_task(workload, hw, policy, config) for policy in (mapping, aligned)]
+        cycles = [solution[0]['total_cycles'] for solution in solutions]
+        metrics = solutions[1][0]
+        mapping_evidence = {}
+        for policy, (_, tile) in zip((mapping, aligned), solutions, strict=True):
+            mapping_evidence['native' if policy is mapping else 'aligned'] = {
+                'mapping_id': policy.mapping_id, 'is_legal': True,
+                'switches': {key: getattr(policy, key) for key in switches},
+                'tile': {key: value for key, value in asdict(tile).items()
+                         if key in {'op_id', 's_tile', 'k_tile', 'l0_tile_n', 'l1_tile_n'}},
+            }
         oracle = measurement['total_cycles']
         residual = abs(cycles[1] - oracle) / oracle
         rows.append({'shape_mkn': [m, k, n], 'native_cycles': cycles[0], 'aligned_cycles': cycles[1],
                      'reference_cycles': oracle, 'reference_metrics': measurement,
+                     'aligned_metrics': metrics, 'mapping_evidence': mapping_evidence,
                      'input_diff': {'macs_delta': m * k * n - measurement['macs'],
-                                    'native_core_peak': op.dual_mac_util.core_tae_peak_macs_per_cycle,
+                                    'native_core_peak': hw.theoretical_peak.core_tae_peak_macs(workload.operators[0].quant_format),
                                     'reference_effective_ideal_peak': measurement['macs'] / measurement['ideal_cycles']},
-                     'definition_diff': {'aligned_ddr_read_minus_reference_bytes': op.ddr_read_bytes - measurement['ddr_read_bytes'],
-                                         'aligned_ddr_write_minus_reference_bytes': op.ddr_write_bytes - measurement['ddr_write_bytes'],
-                                         'aligned_compute_issue_cycles': op.t_tae_executed,
+                     'definition_diff': {'aligned_ddr_read_minus_reference_bytes': metrics['ddr_read_bytes'] - measurement['ddr_read_bytes'],
+                                         'aligned_ddr_write_minus_reference_bytes': metrics['ddr_write_bytes'] - measurement['ddr_write_bytes'],
+                                         'aligned_compute_issue_cycles': metrics['issue_cycles'],
                                          'reference_tae_task_cycles': measurement['tae_cycles']},
                      'native_only_terms': {'combined_ablation_delta_cycles': cycles[0] - cycles[1]},
                      'unexplained_delta_cycles': cycles[1] - oracle,
                      'unexplained_residual': residual, 'passed': residual <= 0.02})
     return {'profile': hw.profile_id, 'input_diff': {'shape_and_precision': 'shared W4A16 raw'},
-            'definition_diff': {'native': 'tile pipeline total_cycles', 'reference': 'legacy T_critical'},
+            'definition_diff': {'native': 'independent Python RTL task schedule total_cycles', 'reference': 'legacy T_critical'},
             'native_only_terms': {'aligned_switches': switches}, 'cases': rows,
             'unexplained_residual': max(row['unexplained_residual'] for row in rows),
             'alignment_passed': all(row['passed'] for row in rows)}

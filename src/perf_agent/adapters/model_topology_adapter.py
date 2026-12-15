@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from perf_agent.ir.base import sha256_obj
 
+MINICPM5_SOURCE = "openbmb/MiniCPM5-15B-A2.5B:official-sample"
+
 
 @dataclass(frozen=True)
 class MiniCPM5Topology:
@@ -48,14 +50,17 @@ def load_minicpm5_topology() -> MiniCPM5Topology:
     return topology
 
 
-def build_linear_workload(*, batch=1, sequence=4096, fusion=False, m_align_slice=1):
+def build_linear_workload(*, batch=1, sequence=4096, fusion=False, m_align_slice=None):
     """Construct the executable linear subset with its own parameter scope."""
+    from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
     from perf_agent.ir.base import EngineType, ExecutionPhase, QuantFormat
     from perf_agent.ir.workload import MoESpec, OperatorNode, WorkloadIR
 
     if type(batch) is not int or batch < 1 or type(sequence) is not int or not 1 <= sequence <= 524288:
         raise ValueError("Positive integer batch and sequence within the context window required")
     topology = load_minicpm5_topology()
+    if m_align_slice is None:
+        m_align_slice = load_hardware_performance_ir().tae_efficiency.m_align_slice
     ops = []
     rows = batch * sequence
     base, remainder = divmod(topology.top_k * rows, topology.experts)
@@ -90,7 +95,7 @@ def build_linear_workload(*, batch=1, sequence=4096, fusion=False, m_align_slice
             linear(f"{prefix}.shared_down", 512, 2048)
     linear("lm_head", 2048, 130560, count=batch)
     return WorkloadIR(
-        workload_id="minicpm5_linear_backbone", source_id="openbmb/MiniCPM5-15B-A2.5B:official-sample",
+        workload_id="minicpm5_linear_backbone", source_id=MINICPM5_SOURCE,
         config_hash=sha256_obj({"topology": topology, "batch": batch, "sequence": sequence, "fusion": fusion}),
         execution_phase=ExecutionPhase.PREFILL, batch_size=batch, seq_len=sequence, kv_len=0,
         chunk_size=sequence, expected_total_params=sum(op.effective_param_count for op in ops),
