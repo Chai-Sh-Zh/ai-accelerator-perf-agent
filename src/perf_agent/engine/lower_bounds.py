@@ -239,7 +239,9 @@ def compute_three_layer_lower_bounds(
 
     # 1. Mapping-independent absolute physical lower bound T_phys_abs_lb(G)
     total_useful_compute_cyc = sum(
-        _op_theoretical_compute_cycles(op, hw, assumption_overrides) for op in ops
+        (per_op_resource_work[op.op_id]["compute_cycles"]
+         if op.op_type in {"causal_flash_attention", "split_kv_attention"}
+         else _op_theoretical_compute_cycles(op, hw, assumption_overrides)) for op in ops
     )
     total_mandatory_ddr_bytes = sum(
         per_op_resource_work[op.op_id].get("mandatory_ddr_bytes", 0.0) for op in ops

@@ -59,7 +59,12 @@ class MiniCPM5Tests(unittest.TestCase):
             self.assertTrue((Path(first) / "inventory_manifest.json").exists())
             self.assertTrue((Path(first) / "workload_ir.json").is_file())
             for artifact in Path(first).iterdir():
-                self.assertEqual(artifact.read_bytes(), (Path(second) / artifact.name).read_bytes())
+                if artifact.is_file():
+                    self.assertEqual(artifact.read_bytes(), (Path(second) / artifact.name).read_bytes())
+            for artifact in (Path(first) / "predictions").rglob("*"):
+                if artifact.is_file() and artifact.suffix in {".json", ".html", ".md"}:
+                    self.assertEqual(artifact.read_bytes(),
+                                     (Path(second) / artifact.relative_to(first)).read_bytes())
 
     def test_linear_subset_scope(self):
         from perf_agent.adapters.model_topology_adapter import build_linear_workload

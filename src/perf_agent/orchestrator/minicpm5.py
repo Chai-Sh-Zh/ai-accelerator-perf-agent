@@ -40,6 +40,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         result["tier0_reference"] = verify_reference(reference_dir)
     if include_linear_diagnostics:
         result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics", hw=hw)
+    result["prediction_runs"] = deliver_graph_predictions(output_dir / "predictions", hw=hw)
     workload = {"model": "openbmb/MiniCPM5-15B-A2.5B", "topology": t,
                 "config_hash": t.config_hash, "total_parameters": t.parameter_groups(),
                 "active_parameters": t.parameter_groups(active=True),
@@ -73,14 +74,40 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     for name, content in {"summary.md": summary, "analysis.html": html}.items():
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
+    artifact_directories = [output_dir / "predictions"]
     if include_linear_diagnostics:
-        for artifact in sorted((output_dir / "linear_diagnostics").rglob("*")):
+        artifact_directories.append(output_dir / "linear_diagnostics")
+    for directory in artifact_directories:
+        for artifact in sorted(directory.rglob("*")):
             if artifact.is_file() and artifact.suffix in {".json", ".html", ".md"}:
                 hashes[artifact.relative_to(output_dir).as_posix()] = sha256_bytes(artifact.read_bytes())
     manifest = {"artifact_sha256": hashes, "config_hash": t.config_hash,
                 "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, "deterministic_signature": sha256_obj(hashes)}
     (output_dir / "inventory_manifest.json").write_text(canonical_json(manifest), encoding="utf-8")
     return result
+
+
+def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR) -> list[dict[str, object]]:
+    """Deliver typed full-graph runs through the normal state machine and store."""
+    reports = []
+    cases = [("prefill", 1, 4096, 0, 1.0)]
+    cases.extend((f"batch16_alpha_{alpha:g}", 16, 1, 4096, alpha)
+                 for alpha in (1.0, 2.0, 3.5))
+    for name, batch, sequence, past, alpha in cases:
+        workload = build_minicpm5_graph(hw, batch=batch, sequence=sequence, past=past, alpha=alpha)
+        mapping = MappingIR(mapping_id=f"minicpm5_{name}", enable_auto_retile=True)
+        mapping, _ = auto_retile_mapping(workload, hw, mapping)
+        output = run_perf_analysis(
+            workload=workload, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
+            assumption_overrides={"w4a16_g128_block_quant_restriction": False,
+                                  "trans_l1_bw_bytes": 64},
+            output_dir=output_dir / name, replay_command="perf-agent minicpm5",
+        )
+        reports.append({"slice": name, "result_verdict": output.result.result_verdict.value,
+                        "cycles": output.result.total_cycles,
+                        "gates_passed": all(gate.passed for gate in output.result.gate_results),
+                        "unresolved_items": output.result.unresolved_items})
+    return reports
 
 
 def deliver_linear_diagnostics(output_dir: Path, *,

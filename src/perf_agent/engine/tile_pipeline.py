@@ -20,6 +20,7 @@ from perf_agent.ir.base import (
     EvidenceRegistry,
     EvidenceType,
     IntervalBound,
+    QuantFormat,
     ResidencyState,
     RunMode,
     SolverMode,
@@ -1003,6 +1004,7 @@ def _solve_non_mac_op(
     op_unresolved_tbds: frozenset[str] | None = None,
     input_edges: tuple[TensorEdge, ...] = (),
     output_edges: tuple[TensorEdge, ...] = (),
+    workload: WorkloadIR | None = None,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
@@ -1024,6 +1026,23 @@ def _solve_non_mac_op(
         out_bytes = sum(max(edge.logical_bytes for edge in group) for group in tensors.values())
         ddr_wr = sum(max(edge.logical_bytes for edge in group) for group in tensors.values()
                      if any(edge.residency_state == ResidencyState.MATERIALIZED_DDR for edge in group))
+    attention_macs = 0
+    historical_kv = 0
+    reduction_bytes = 0
+    if op.op_type in {"causal_flash_attention", "split_kv_attention"}:
+        if workload is None:
+            raise ValueError("Attention requires workload sequence and KV context")
+        # QK and AV, with the causal diagonal included for prefill. The graph
+        # width is Hq*dh. Historical K/V has two KV heads of width 128.
+        pairs = (workload.seq_len * (workload.seq_len + 1) // 2
+                 if op.op_type == "causal_flash_attention" else workload.kv_len + 1)
+        attention_macs = workload.batch_size * 2 * op.n_dim * pairs
+        historical_kv = workload.batch_size * workload.kv_len * 2 * 2 * 128 * 2
+        in_bytes += historical_kv
+        ddr_rd += historical_kv
+        if op.op_type == "split_kv_attention":
+            # FP32 partial output and two LSE statistics per query head.
+            reduction_bytes = workload.batch_size * (op.n_dim // 128) * 130 * 4 * cfg.num_slices
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1033,7 +1052,7 @@ def _solve_non_mac_op(
     )
 
     t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + out_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    t_l1 = (in_bytes + out_bytes + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1092,10 +1111,20 @@ def _solve_non_mac_op(
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 1.0
 
+    if attention_macs:
+        # Attention's matrix work uses BF16 TAE throughput. The vector phase
+        # remains exposed in this Level 1 serialized analytical schedule.
+        matrix_cycles = attention_macs / hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16)
+        t_comp += matrix_cycles
+        if t_low_comp is not None and t_high_comp is not None:
+            t_low_comp += matrix_cycles
+            t_high_comp += matrix_cycles
+        bottleneck = BottleneckLabel.COMPUTE_TENSOR
+
     t_overlap_lb = max(
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
-        (in_bytes + out_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
+        (in_bytes + out_bytes + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
     t_total = max(t_comp, t_ddr, t_l1, t_overlap_lb)
     if interval_param is not None and t_low_comp is not None and t_high_comp is not None:
@@ -1125,12 +1154,12 @@ def _solve_non_mac_op(
         l1_logical_bytes={"Act": in_bytes, "Wgt": 0.0, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
         l3_phys_mem_rd_bytes={
             "DDR": {"Act": ddr_rd, "Wgt": 0.0, "Out": 0.0},
-            "L1": {"Act": in_bytes, "Wgt": 0.0, "Out": ddr_wr},
+            "L1": {"Act": in_bytes, "Wgt": 0.0, "Out": ddr_wr, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
             "DDR": {"Act": 0.0, "Wgt": 0.0, "Out": ddr_wr},
-            "L1": {"Act": ddr_rd, "Wgt": 0.0, "Out": out_bytes},
+            "L1": {"Act": ddr_rd, "Wgt": 0.0, "Out": out_bytes, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_reconciliation_terms={
@@ -1144,7 +1173,7 @@ def _solve_non_mac_op(
         },
         l4_link_bytes={
             "DDR": ddr_tot,
-            "L1": in_bytes + out_bytes + ddr_rd + ddr_wr,
+            "L1": in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
             "Online_FIFO": in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0,
         },
@@ -1192,16 +1221,88 @@ def _solve_non_mac_op(
         t_total_interval=t_interval,
         evidence_ids={"total_cycles": ev_tot.evidence_id},
     )
-    mandatory_ddr_non_mac = (in_bytes if is_external_input else 0.0) + (out_bytes if is_external_output else 0.0)
+    mandatory_ddr_non_mac = ((in_bytes if is_external_input else historical_kv)
+                             + (out_bytes if is_external_output else 0.0))
     res_work = {
-        "compute_cycles": elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
+        "compute_cycles": (elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0)
+        + attention_macs / hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16),
         "ddr_bytes": ddr_tot,
-        "l1_bytes": in_bytes + out_bytes + ddr_rd + ddr_wr,
+        "l1_bytes": in_bytes + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
         "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }
     wf_parts = {"t1": 0.0, "t2": 0.0, "t3": 0.0, "t4": 0.0, "t5": 0.0, "t6": t_total}
     return op_res, res_work, wf_parts
+
+
+def _solve_grouped_linear(
+    op: OperatorNode, om: OperatorMapping, hw: HardwarePerformanceIR, mapping: MappingIR,
+    registry: EvidenceRegistry, *, workload: WorkloadIR, run_mode: RunMode,
+    assumption_overrides: dict[str, object], input_residency: ResidencyState,
+    output_residency: ResidencyState, is_external_input: bool, is_external_output: bool,
+    op_unresolved_tbds: frozenset[str],
+) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
+    """Execute each nonempty expert with its own row alignment and weights."""
+    if workload.moe_spec is None:
+        raise ValueError("Grouped linear requires MoESpec")
+    histogram = workload.moe_spec.expert_tokens_exec
+    if sum(histogram) != op.m_tokens or not any(histogram):
+        raise ValueError("Grouped linear rows must equal executed expert assignments")
+    solved = {}
+    for rows in sorted(set(histogram) - {0}):
+        expert = replace(op, op_id=f"{op.op_id}.rows_{rows}", op_type="linear",
+                         m_tokens=rows, param_count=op.k_dim * op.n_dim)
+        solved[rows] = _solve_linear_physics_strict(
+            expert, replace(om, op_id=expert.op_id), hw, mapping, registry, run_mode=run_mode,
+            assumption_overrides=assumption_overrides, input_residency=input_residency,
+            output_residency=output_residency, is_external_input=is_external_input,
+            is_external_output=is_external_output, op_unresolved_tbds=op_unresolved_tbds,
+        )
+    parts = [solved[rows] for rows in histogram if rows]
+    results = [part[0] for part in parts]
+
+    def sum_maps(maps):
+        keys = set().union(*(value.keys() for value in maps))
+        return {key: (sum_maps([value.get(key, {}) for value in maps])
+                      if isinstance(next(value[key] for value in maps if key in value), dict)
+                      else sum(value.get(key, 0.0) for value in maps)) for key in sorted(keys)}
+
+    total = sum(result.t_total for result in results)
+    useful = sum(result.dual_mac_util.useful_macs for result in results)
+    padded = sum(result.dual_mac_util.executed_padded_macs for result in results)
+    util = results[0].dual_mac_util
+    peak = util.engine_peak_macs_per_cycle
+    core_peak = util.core_tae_peak_macs_per_cycle
+    util = replace(util, useful_macs=useful, executed_padded_macs=padded,
+                   eta_eff_engine=useful / peak / total, eta_exec_engine=padded / peak / total,
+                   eta_shape=useful / padded, eta_eff_core_tae=useful / core_peak / total,
+                   eta_exec_core_tae=padded / core_peak / total)
+    ledger = ThreeLevelTrafficLedger(**{
+        name: sum_maps([getattr(result.traffic_ledger, name) for result in results])
+        for name in ThreeLevelTrafficLedger.__dataclass_fields__
+    })
+    additive = ("t_useful_compute", "t_tae_executed", "t_prologue", "t_steady",
+                "t_epilogue", "t_unhidden", "t_overlap_lb", "ddr_read_bytes",
+                "ddr_write_bytes", "ddr_total_bytes")
+    metrics = {name: sum(getattr(result, name) for result in results) for name in additive}
+    interval = None
+    if any(result.t_total_interval is not None for result in results):
+        interval = IntervalBound(
+            low=sum(result.t_total_interval.low if result.t_total_interval else result.t_total for result in results),
+            high=sum(result.t_total_interval.high if result.t_total_interval else result.t_total for result in results),
+            nominal=total, unit="cycles", parameter="grouped_expert_tbds")
+    evidence = registry.register(namespace=op.op_id, metric_name="total_cycles", value=total,
+                                 unit="cycles", evidence_type=EvidenceType.ASSUMED,
+                                 source="grouped_expert_analytical_schedule",
+                                 coverage_tag=CoverageTag.EXTRAPOLATED, interval=interval)
+    result = replace(results[0], op_id=op.op_id, op_type=op.op_type, t_total=total,
+                     **metrics, dual_mac_util=util, traffic_ledger=ledger, t_total_interval=interval,
+                     ddr_avg_bw=metrics["ddr_total_bytes"] / total,
+                     capacity_budgets=tuple(max((result.capacity_budgets[index] for result in results),
+                                               key=lambda entry: entry.peak_bytes)
+                                            for index in range(len(results[0].capacity_budgets))),
+                     evidence_ids={"total_cycles": evidence.evidence_id})
+    return result, sum_maps([part[1] for part in parts]), sum_maps([part[2] for part in parts])
 
 
 def solve_workload(
@@ -1256,7 +1357,14 @@ def solve_workload(
             op, om, run_mode, assumption_overrides, active_tbd_item_ids
         )
 
-        if op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
+        if op.op_type == "grouped_linear":
+            res, work, wf = _solve_grouped_linear(
+                op, om, hw, mapping, registry, workload=workload, run_mode=run_mode,
+                assumption_overrides=assumption_overrides, input_residency=in_res,
+                output_residency=out_res, is_external_input=is_ext_in, is_external_output=is_ext_out,
+                op_unresolved_tbds=op_unresolved_tbds,
+            )
+        elif op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
             res, work, wf = _solve_linear_v6_compat(
                 op,
                 om,
@@ -1295,6 +1403,7 @@ def solve_workload(
                 op_unresolved_tbds=op_unresolved_tbds,
                 input_edges=tuple(in_edges.get(op.op_id, ())),
                 output_edges=tuple(out_edges.get(op.op_id, ())),
+                workload=workload,
             )
 
         op_results.append(res)
