@@ -150,6 +150,6 @@ def prefill_bound(batch: int = 1, sequence: int = 4096, *,
             "chunk_policy_lb_cycles": max(compute, ddr),
             "mandatory_ddr_lb_cycles": mandatory_ddr / peak.ddr_bw_bytes_per_cycle,
             "chunk_size": chunk_size, "causal_diagonal_included": True,
-            "traffic_scope": "mandatory external DDR lower bound",
+            "traffic_scope": "external DDR under selected prefill chunk policy",
             "traffic_ledger": {"logical": logical, "physical_memory": {"DDR_read": read, "DDR_write": write},
                                "physical_links": {"DDR": read + write}}}

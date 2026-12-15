@@ -185,3 +185,29 @@ class MiniCPM5GraphTests(unittest.TestCase):
                         reached.add(edge.src_op)
                 self.assertEqual(reached, set(order))
                 self.assertEqual(sum(graph.moe_spec.expert_tokens_exec), 16 * batch * sequence)
+
+    def test_broken_full_graphs_are_invalid_at_the_normal_entry_point(self):
+        from perf_agent.engine.legality import auto_retile_mapping
+        from perf_agent.orchestrator.runner import run_perf_analysis
+
+        hw = load_hardware_performance_ir()
+        graph = build_minicpm5_graph(hw, sequence=1, past=4096)
+        histogram = (16,) + (0,) * 159
+        broken = (
+            replace(graph, edges=()),
+            replace(graph, edges=tuple(edge for edge in graph.edges
+                                      if not (edge.dst_op.endswith('.attention')
+                                              and edge.src_op.endswith('.kv_append')))),
+            replace(graph, moe_spec=replace(graph.moe_spec,
+                                            expert_tokens_logical=histogram,
+                                            expert_tokens_exec=histogram)),
+        )
+        for workload in broken:
+            mapping, _ = auto_retile_mapping(workload, hw, MappingIR(mapping_id='bad_graph'))
+            output = run_perf_analysis(
+                workload=workload, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
+                assumption_overrides={'w4a16_g128_block_quant_restriction': False,
+                                      'trans_l1_bw_bytes': 64,
+                                      'rvv_fallback_cycles': 'parametric_excluded'},
+            )
+            self.assertEqual(output.result.result_verdict.value, 'INVALID')

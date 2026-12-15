@@ -63,17 +63,19 @@ def _build_capacity_budgets(
     op: OperatorNode,
     om: OperatorMapping,
     hw: HardwarePerformanceIR,
+    staging_bytes: int = 0,
 ) -> tuple[CapacityBudgetEntry, ...]:
     cfg = hw.configured_spec
     fp = compute_op_buffer_footprint(op, om, hw)
     entries = [
         CapacityBudgetEntry(
             memory_space="L1",
-            peak_bytes=fp.l1_total_bytes,
+            peak_bytes=fp.l1_total_bytes + staging_bytes,
             capacity_bytes=cfg.l1_size_bytes,
-            within_capacity=fp.l1_total_bytes <= cfg.l1_size_bytes,
+            within_capacity=fp.l1_total_bytes + staging_bytes <= cfg.l1_size_bytes,
             breakdown={
                 "act": fp.l1_act_bytes,
+                "ldma_staging_ping_pong": staging_bytes,
                 "wgt_ping_pong": fp.l1_wgt_bytes,
                 "scale_ping_pong": fp.l1_scale_bytes,
                 "out_ping_pong": fp.l1_out_bytes,
@@ -1153,7 +1155,8 @@ def _solve_non_mac_op(
             and "rvv_fallback_cycles" in assumption_overrides
             and assumption_overrides["rvv_fallback_cycles"] is not None
         ):
-            t_comp = float(assumption_overrides["rvv_fallback_cycles"])  # type: ignore[arg-type]
+            value = assumption_overrides["rvv_fallback_cycles"]
+            t_comp = 0.0 if value == "parametric_excluded" else float(value)  # type: ignore[arg-type]
         else:
             t_low_comp, t_high_comp = 256.0, 4096.0
             t_comp = t_high_comp
@@ -1268,7 +1271,10 @@ def _solve_non_mac_op(
         s_hiding_line_ddr=0.0,
         s_hiding_line_l0=0.0,
         dual_mac_util=dual_util,
-        capacity_budgets=_build_capacity_budgets(op, om, hw),
+        capacity_budgets=_build_capacity_budgets(
+            op, om, hw, 2 * sum(edge.ldma_staging_tile_bytes for edge in (*input_edges, *output_edges)
+                                 if edge.residency_state == ResidencyState.MATERIALIZED_DDR)
+            if op.engine_hint == EngineType.TRANS else 0),
         traffic_ledger=ledger,
         primary_bottleneck=bottleneck,
         coverage_tag=CoverageTag.EXTRAPOLATED,

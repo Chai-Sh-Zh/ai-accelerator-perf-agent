@@ -1,6 +1,8 @@
 """Deterministic M1b analytical inventory delivery."""
 import json
 import math
+import shlex
+from html import escape
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
@@ -22,7 +24,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
     t = load_minicpm5_topology()
     hw = load_hardware_performance_ir()
     scenario_overrides = {"w4a16_g128_block_quant_restriction": False,
-                          "trans_l1_bw_bytes": 64}
+                          "trans_l1_bw_bytes": 64, "rvv_fallback_cycles": "parametric_excluded"}
     scenario_overrides.update(assumption_overrides or {})
     supported_overrides = {"w4a16_g128_block_quant_restriction",
                            "trans_l1_bw_bytes", "rvv_fallback_cycles",
@@ -36,6 +38,8 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         if key == 'w4a16_g128_block_quant_restriction':
             if type(value) is not bool:
                 raise ValueError(f'{key} must be boolean')
+        elif key == 'rvv_fallback_cycles' and value == 'parametric_excluded':
+            continue
         elif (isinstance(value, bool) or not isinstance(value, (int, float))
               or not math.isfinite(value) or value <= 0):
             raise ValueError(f'{key} must be finite and strictly positive')
@@ -56,13 +60,31 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         result["tier0_reference"] = verify_reference(reference_dir)
     if include_linear_diagnostics:
         result["linear_diagnostics"] = deliver_linear_diagnostics(output_dir / "linear_diagnostics", hw=hw)
+    replay_args = ["perf-agent", "minicpm5", "--out-dir", "minicpm5-replay", "--mode", run_mode.value,
+                   "--alpha", str(alpha)]
+    if include_linear_diagnostics:
+        replay_args.append("--linear-diagnostics")
+    if reference_dir is not None:
+        replay_args.extend(["--reference-dir", str(reference_dir.resolve())])
+    if chunk_size is not None:
+        replay_args.extend(["--chunk-size", str(chunk_size)])
+    for key, value in sorted((assumption_overrides or {}).items()):
+        replay_args.extend(["--override", f"{key}={value}"])
     prediction_runs = deliver_graph_predictions(output_dir / "predictions", hw=hw, run_mode=run_mode,
                                                alpha=alpha, chunk_size=chunk_size,
+                                               replay_command=shlex.join(replay_args),
                                                overrides=scenario_overrides if run_mode == RunMode.SCENARIO else {})
     result["prediction_runs"] = [{key: value for key, value in report.items() if key != "formal_artifacts"}
                                     for report in prediction_runs]
+    decode_runs = [report for report in prediction_runs if report['slice'].startswith('decode_')]
+    result['decode_prediction'] = {
+        'steps': [{'context': report['context'], 'cycles': report['cycles'],
+                   'gates_passed': report['gates_passed'], 'verdict': report['result_verdict']}
+                  for report in decode_runs],
+        'total_cycles': sum(report['cycles'] for report in decode_runs),
+    }
     result['unresolved_items'] = sorted({
-        str(item) for report in prediction_runs for item in report['unresolved_items']
+        item.item_id for report in prediction_runs for item in report['unresolved_items'] if not item.override_applied
     })
     if not all(report['gates_passed'] for report in prediction_runs):
         result['unresolved_items'].append('Full-graph prediction has failed acceptance gates')
@@ -95,8 +117,18 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         content = canonical_json(payload)
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
-    summary = formal["summary.md"]
-    html = formal["analysis.html"]
+    labels = ["Slice", "Context", "Prediction (cycles)", "Verdict", "Gates"]
+    rows = [[r['slice'], str(r['context']), str(r['cycles']), r['result_verdict'],
+             'PASS' if r['gates_passed'] else 'FAIL'] for r in prediction_runs]
+    title = f"MiniCPM5 M1b · {result['result_verdict']} · {result['watermark'] or run_mode.value}"
+    total = f"128-step Decode prediction: {result['decode_prediction']['total_cycles']} cycles"
+    summary = f"# {title}\n\n{total}\n\n" + "\n".join(
+        "| " + " | ".join(row) + " |" for row in [labels, ["---"] * len(labels), *rows])
+    html = (f'<!doctype html><meta charset="utf-8"><title>{escape(title)}</title>'
+            f'<h1>{escape(title)}</h1><p>{escape(total)}</p><table><tr>'
+            + ''.join(f'<th>{cell}</th>' for cell in labels) + '</tr>'
+            + ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in rows)
+            + '</table>')
     for name, content in {"summary.md": summary, "analysis.html": html}.items():
         (output_dir / name).write_text(content, encoding="utf-8")
         hashes[name] = sha256_bytes(content.encode())
@@ -137,12 +169,15 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
 def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
                               run_mode: RunMode = RunMode.SCENARIO, alpha: float = 1.0,
                               chunk_size: int | None = None,
+                              replay_command: str = "perf-agent minicpm5 --out-dir minicpm5-replay",
                               overrides: dict[str, object] | None = None) -> list[dict[str, object]]:
     """Deliver typed full-graph runs through the normal state machine and store."""
     reports = []
     cases = [("prefill_unfused", 1, 4096, 0, alpha, (False,) * 7),
              ("prefill_fused", 1, 4096, 0, alpha, (True,) * 7),
              ("decode_first", 1, 1, 4096, alpha, (False,) * 7)]
+    cases.extend((f"decode_step_{step:03d}", 1, 1, 4095 + step, alpha, (False,) * 7)
+                 for step in range(2, 129))
     cases.extend((f"batch16_alpha_{batch_alpha:g}", 16, 1, 4096, batch_alpha, (False,) * 7)
                  for batch_alpha in (1.0, 2.0, 3.5))
     for name, batch, sequence, past, case_alpha, fusion_mask in cases:
@@ -160,12 +195,13 @@ def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
         output = run_perf_analysis(
             workload=workload, hw=hw, mapping=mapping, run_mode=run_mode,
             assumption_overrides=overrides or {},
-            output_dir=output_dir / name, replay_command="perf-agent minicpm5",
+            output_dir=None if name.startswith("decode_step_") else output_dir / name,
+            replay_command=replay_command,
         )
         formal_artifacts = ({filename: path.read_text(encoding="utf-8")
                              for filename, path in output.bundle.artifact_paths.items()}
                             if output.bundle is not None else {})
-        reports.append({"slice": name, "formal_artifacts": formal_artifacts,
+        reports.append({"slice": name, "context": past + sequence, "formal_artifacts": formal_artifacts,
                         "result_verdict": output.result.result_verdict.value,
                         "cycles": output.result.total_cycles,
                         "gates_passed": all(gate.passed for gate in output.result.gate_results),

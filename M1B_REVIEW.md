@@ -21,3 +21,9 @@
 - 放行仍阻塞。128 步正式 Decode、冻结 RVV 假设、汇总与 replay、FIFO 和 staging 账本及状态标签仍需闭环。上述物理账本还需以完整工件做独立复算并用坏图复测。
 
 正式入口 2c951a0 的六份结果均通过 Gate 但为 PARTIAL。两份 Prefill 各有 469,876,736 个 Attention 有效计算周期，物理下界分别为 1,075,842,248 cyc（全关）与 1,070,274,248 cyc（全开）。首步 Decode 图与独立解析下界均为 11,112,960.25 cyc。
+
+### 主 Decode 与坏拓扑端到端复测
+
+主入口从上下文 4097 到 4224 运行 128 次全图预测，各步 Gate 通过。冻结场景累计 2,400,378,883.529412 cycles，首步 18,738,736.02757353，末步 18,767,184.02757353。delivery.json 的 decode_prediction 逐步列出上下文、周期、Gate 状态和 verdict。首步保留完整 IR，后续步骤使用内存 runner。汇总 MD 与 HTML 展示全部 133 次预测。冻结 RVV 排除开销写入 manifest，VAE 未确认吞吐仍触发 PARTIAL。
+
+空边、删除所有 KV 输入、单个专家独占 Top-16 三种正式入口反例均返回 INVALID。图回归 12/12 通过。TRANS staging 双缓冲纳入容量报告，chunk DDR 账本使用策略标签。Tier 0 重测仍为 0/16，M1b 放行继续阻塞。

@@ -54,7 +54,12 @@ class MiniCPM5Tests(unittest.TestCase):
 
     def test_delivery_determinism(self):
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            deliver_minicpm5(Path(first))
+            delivery = deliver_minicpm5(Path(first))
+            prediction = delivery["decode_prediction"]
+            steps = prediction["steps"]
+            self.assertEqual([step["context"] for step in steps], list(range(4097, 4225)))
+            self.assertTrue(all(step["gates_passed"] for step in steps))
+            self.assertEqual(sum(step["cycles"] for step in steps), prediction["total_cycles"])
             deliver_minicpm5(Path(second))
             self.assertTrue((Path(first) / "inventory_manifest.json").exists())
             self.assertTrue((Path(first) / "workload_ir.json").is_file())
