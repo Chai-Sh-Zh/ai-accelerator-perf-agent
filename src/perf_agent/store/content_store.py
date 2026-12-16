@@ -173,6 +173,7 @@ class ContentAddressedStore:
             artifact_sha256=artifact_sha256,
             deterministic_signature=det_sig,
             replay_command=replay_command,
+            assumption_overrides=result.assumption_overrides,
         )
         manifest_bytes = canonical_json(manifest).encode("utf-8")
         manifest_path = run_dir / "run_manifest.json"

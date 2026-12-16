@@ -3,50 +3,73 @@
   "$id": "https://ai-accelerator-perf-agent.local/schemas/mapping_ir.schema.json",
   "title": "MappingIR",
   "description": "Mapping and Tiling IR schema (Section 4.3).",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "mapping_id",
-    "solver_mode",
-    "optimality_level",
-    "search_space_size",
-    "evaluated_candidates",
-    "enable_auto_retile",
-    "ideal_overhead_ref",
-    "mdma_bw_override",
-    "enable_ddr_latency",
-    "enable_l1_efficiency",
-    "enable_descriptor_overhead",
-    "enable_op_startup_teardown",
-    "operator_mappings",
-    "fusion_mask_7bit"
-  ],
-  "properties": {
-    "mapping_id": { "type": "string", "minLength": 1 },
-    "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
-    "optimality_level": {
-      "type": "string",
-      "enum": ["EXACT_GLOBAL", "EXACT_WITHIN_SUBSPACE", "HEURISTIC_BEST_FOUND", "SINGLE_POLICY"]
-    },
-    "search_space_size": { "type": "integer", "minimum": 1 },
-    "evaluated_candidates": { "type": "integer", "minimum": 0 },
-    "enable_auto_retile": { "type": "boolean" },
-    "ideal_overhead_ref": { "type": "boolean" },
-    "mdma_bw_override": { "type": ["number", "null"], "minimum": 0 },
-    "enable_ddr_latency": { "type": "boolean" },
-    "enable_l1_efficiency": { "type": "boolean" },
-    "enable_descriptor_overhead": { "type": "boolean" },
-    "enable_op_startup_teardown": { "type": "boolean" },
-    "operator_mappings": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/OperatorMapping" }
-    },
-    "fusion_mask_7bit": {
-      "type": "array",
-      "items": { "type": "boolean" }
+  "oneOf": [
+    { "$ref": "#/$defs/MappingDocument" },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["mapping_id", "slices"],
+      "properties": {
+        "mapping_id": { "const": "minicpm5_series" },
+        "slices": {
+          "type": "array", "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["slice", "run_id", "mapping_id", "mask", "template"],
+            "properties": {
+              "slice": { "type": "string" }, "run_id": { "type": "string" },
+              "mapping_id": { "type": "string" }, "mask": { "enum": ["0000000", "1111111"] },
+              "template": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
     }
-  },
+  ],
   "$defs": {
+    "MappingDocument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mapping_id",
+        "solver_mode",
+        "optimality_level",
+        "search_space_size",
+        "evaluated_candidates",
+        "enable_auto_retile",
+        "ideal_overhead_ref",
+        "mdma_bw_override",
+        "enable_ddr_latency",
+        "enable_l1_efficiency",
+        "enable_descriptor_overhead",
+        "enable_op_startup_teardown",
+        "operator_mappings",
+        "fusion_mask_7bit"
+      ],
+      "properties": {
+        "mapping_id": { "type": "string", "minLength": 1 },
+        "solver_mode": { "type": "string", "enum": ["physics-strict", "v6-compat"] },
+        "optimality_level": {
+          "type": "string",
+          "enum": ["EXACT_GLOBAL", "EXACT_WITHIN_SUBSPACE", "HEURISTIC_BEST_FOUND", "SINGLE_POLICY"]
+        },
+        "search_space_size": { "type": "integer", "minimum": 1 },
+        "evaluated_candidates": { "type": "integer", "minimum": 0 },
+        "enable_auto_retile": { "type": "boolean" },
+        "ideal_overhead_ref": { "type": "boolean" },
+        "mdma_bw_override": { "type": ["number", "null"], "minimum": 0 },
+        "enable_ddr_latency": { "type": "boolean" },
+        "enable_l1_efficiency": { "type": "boolean" },
+        "enable_descriptor_overhead": { "type": "boolean" },
+        "enable_op_startup_teardown": { "type": "boolean" },
+        "operator_mappings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OperatorMapping" }
+        },
+        "fusion_mask_7bit": {
+          "type": "array",
+          "items": { "type": "boolean" }
+        }
+      }
+    },
     "EngineType": {
       "type": "string",
       "enum": [

@@ -491,7 +491,7 @@ def _execute_and_deliver_pipeline(
             fsm.transition(StateName.DELIVERING, "Gate 1/3 revisions exhausted -> PARTIAL delivery")
         elif plan.triggers_partial_tbd:
             final_verdict = ResultVerdict.PARTIAL
-            fsm.transition(StateName.DELIVERING, "Official mode touched TBD engine -> direct PARTIAL interval delivery")
+            fsm.transition(StateName.DELIVERING, f"{run_mode.value} mode has unresolved TBD parameters -> PARTIAL interval delivery")
         else:
             final_verdict = ResultVerdict.COMPLETE
             fsm.transition(StateName.DELIVERING, "All Gate 1-4 checks passed -> COMPLETE delivery")

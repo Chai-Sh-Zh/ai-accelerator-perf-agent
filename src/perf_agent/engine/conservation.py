@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from perf_agent.ir.base import EPS_REL, SolverMode
+from perf_agent.ir.base import EPS_REL, ResidencyState, SolverMode
 from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.result_evidence import (
     ConservationCheckItem,
@@ -26,6 +26,9 @@ def _check_moe_three_stage(moe: MoESpec, num_slices: int) -> tuple[bool, str]:
 
     expected_routed = moe.top_k * t_valid
     expected_shared = moe.shared_experts * t_valid
+    for counts in (moe.expert_tokens_logical, moe.expert_tokens_exec):
+        if len(counts) != moe.num_experts or any(type(n) is not int or not 0 <= n <= t_valid for n in counts):
+            return False, "Top-K requires distinct experts per token and a complete expert histogram"
     sum_logical = sum(moe.expert_tokens_logical)
     if sum_logical != expected_routed:
         return False, f"Logical routed tokens {sum_logical} != K*T_valid ({expected_routed})"
@@ -78,7 +81,12 @@ class ConservationValidator:
         # Check 1: Scoped parameter closure (±0)
         parsed_params = workload.parsed_total_params()
         expected_params = workload.expected_total_params
+        from perf_agent.adapters.model_topology_adapter import load_minicpm5_topology
+        from perf_agent.engine.legality import is_minicpm5_full_graph
+
         p_ok = parsed_params == expected_params
+        if is_minicpm5_full_graph(workload):
+            p_ok = p_ok and expected_params == sum(load_minicpm5_topology().parameter_groups().values())
         checks.append(
             ConservationCheckItem(
                 check_id="GATE2_1_PARAM_CLOSURE",
@@ -95,7 +103,44 @@ class ConservationValidator:
         if workload.moe_spec is not None:
             moe_ok, moe_detail = _check_moe_three_stage(workload.moe_spec, hw.configured_spec.num_slices)
         else:
-            moe_ok, moe_detail = True, "Non-MoE workload; MoE 3-stage conservation trivially satisfied."
+            has_moe = any(
+                op.op_type in {"grouped_linear", "dispatch", "weighted_scatter_add", "packed_swiglu"}
+                for op in workload.operators
+            )
+            moe_ok = not has_moe
+            moe_detail = (
+                "MoE operators require an explicit three-stage token specification."
+                if has_moe else "Non-MoE workload; MoE 3-stage conservation trivially satisfied."
+            )
+        if workload.moe_spec and workload.moe_spec.m_align_slice != hw.tae_efficiency.m_align_slice:
+            moe_ok, moe_detail = False, "MoE alignment differs from hardware"
+        if is_minicpm5_full_graph(workload):
+            by_id = {op.op_id: op for op in workload.operators}
+            parents = {oid: set() for oid in by_id}
+            for edge in workload.edges:
+                if edge.dst_op in parents and edge.src_op in by_id:
+                    parents[edge.dst_op].add(edge.src_op)
+            for oid, op in by_id.items():
+                if op.op_type != "embedding" and not parents[oid]:
+                    moe_ok, moe_detail = False, f"Missing tensor inputs for {oid}"
+                    break
+                if oid.endswith(".attention") and not any(
+                    source.endswith((".kv_append", ".kv_state_view")) for source in parents[oid]
+                ):
+                    moe_ok, moe_detail = False, f"Missing KV dependency for {oid}"
+                    break
+            if moe_ok and workload.moe_spec:
+                alignment = hw.configured_spec.num_slices * hw.tae_efficiency.m_align_slice
+                rows = sum(math.ceil(n / alignment) * alignment for n in workload.moe_spec.expert_tokens_exec)
+                shared = math.ceil(workload.moe_spec.shared_tokens_exec / alignment) * alignment
+                moe_detail += f" shared_hw_padded={shared}."
+                for res in operator_results:
+                    op = by_id[res.op_id]
+                    expected_rows = rows if op.op_type == "grouped_linear" else shared
+                    if ((op.op_type == "grouped_linear" or op.op_id.endswith((".shared_gate", ".shared_up", ".shared_down")))
+                            and res.dual_mac_util.executed_padded_macs != expected_rows * op.k_dim * op.n_dim):
+                        moe_ok, moe_detail = False, f"Executed MACs disagree with hardware padding for {op.op_id}"
+                        break
         checks.append(
             ConservationCheckItem(
                 check_id="GATE2_2_MOE_3STAGE",
@@ -170,6 +215,13 @@ class ConservationValidator:
                         f"{res.op_id}:L0_Wgt({l0_wr_map['Wgt']:.2f})!=L1_rd_Wgt*fanout({l1_rd_wgt:.2f}*{slices}|1)"
                     )
 
+        by_result = {r.op_id: r for r in operator_results}
+        for edge in workload.edges:
+            if edge.residency_state == ResidencyState.FUSED_ONLINE_FIFO:
+                for oid in (edge.src_op, edge.dst_op):
+                    result = by_result.get(oid)
+                    if result is None or result.traffic_ledger.l4_link_bytes.get("Online_FIFO", 0) != edge.logical_bytes:
+                        traffic_violations.append(f"{oid}:FIFO bytes disagree with {edge.edge_id}")
         c3_ok = (len(cap_violations) == 0) and (len(traffic_violations) == 0)
         c3_status = (
             "PASS"
@@ -250,6 +302,10 @@ class ConservationValidator:
             )
         for res in operator_results:
             wtol = max(1.0, res.t_overlap_lb) * EPS_REL
+            if abs(lower_bounds.per_window_overlap_lb.get(res.op_id, -1) - res.t_overlap_lb) > wtol:
+                lb_violations.append(f"{res.op_id}:window lower bound identity mismatch")
+            if abs(res.t_tae_executed + res.t_unhidden - res.t_total) > max(1.0, res.t_total) * EPS_REL:
+                lb_violations.append(f"{res.op_id}:TAE + unhidden cycle partition mismatch")
             if res.t_total + wtol < res.t_overlap_lb:
                 lb_violations.append(
                     f"{res.op_id}:T_pred({res.t_total:.3f}) < T_overlap_lb({res.t_overlap_lb:.3f})"

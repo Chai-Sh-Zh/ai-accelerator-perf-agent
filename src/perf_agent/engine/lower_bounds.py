@@ -239,7 +239,9 @@ def compute_three_layer_lower_bounds(
 
     # 1. Mapping-independent absolute physical lower bound T_phys_abs_lb(G)
     total_useful_compute_cyc = sum(
-        _op_theoretical_compute_cycles(op, hw, assumption_overrides) for op in ops
+        _op_theoretical_compute_cycles(op, hw, assumption_overrides) if op.is_mac_op
+        else per_op_resource_work[op.op_id].get("useful_matrix_cycles", 0.0)
+        for op in ops
     )
     total_mandatory_ddr_bytes = sum(
         per_op_resource_work[op.op_id].get("mandatory_ddr_bytes", 0.0) for op in ops

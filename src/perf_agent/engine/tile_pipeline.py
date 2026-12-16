@@ -20,6 +20,7 @@ from perf_agent.ir.base import (
     EvidenceRegistry,
     EvidenceType,
     IntervalBound,
+    QuantFormat,
     ResidencyState,
     RunMode,
     SolverMode,
@@ -37,7 +38,7 @@ from perf_agent.ir.tbd import (
     TBD_ITEM_TO_OVERRIDE_KEY,
     resolve_operator_tbd_item_ids,
 )
-from perf_agent.ir.workload import OperatorNode, WorkloadIR
+from perf_agent.ir.workload import OperatorNode, TensorEdge, WorkloadIR
 
 
 @dataclass(frozen=True)
@@ -62,17 +63,19 @@ def _build_capacity_budgets(
     op: OperatorNode,
     om: OperatorMapping,
     hw: HardwarePerformanceIR,
+    staging_bytes: int = 0,
 ) -> tuple[CapacityBudgetEntry, ...]:
     cfg = hw.configured_spec
     fp = compute_op_buffer_footprint(op, om, hw)
     entries = [
         CapacityBudgetEntry(
             memory_space="L1",
-            peak_bytes=fp.l1_total_bytes,
+            peak_bytes=fp.l1_total_bytes + staging_bytes,
             capacity_bytes=cfg.l1_size_bytes,
-            within_capacity=fp.l1_total_bytes <= cfg.l1_size_bytes,
+            within_capacity=fp.l1_total_bytes + staging_bytes <= cfg.l1_size_bytes,
             breakdown={
                 "act": fp.l1_act_bytes,
+                "ldma_staging_ping_pong": staging_bytes,
                 "wgt_ping_pong": fp.l1_wgt_bytes,
                 "scale_ping_pong": fp.l1_scale_bytes,
                 "out_ping_pong": fp.l1_out_bytes,
@@ -381,6 +384,7 @@ def _solve_linear_physics_strict(
     is_external_input: bool = True,
     is_external_output: bool = True,
     op_unresolved_tbds: frozenset[str] | None = None,
+    row_alignment_per_slice: int = 1,
     _mac_core_override: float | None = None,
     _suppress_interval: bool = False,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
@@ -498,7 +502,7 @@ def _solve_linear_physics_strict(
     for sp in range(s_passes):
         s_cur = min(s_tile, s_total - sp * s_tile)
         per_slice_tokens = math.ceil(s_cur / slices)
-        s_padded = per_slice_tokens * slices
+        s_padded = math.ceil(per_slice_tokens / row_alignment_per_slice) * row_alignment_per_slice * slices
 
         for kp in range(k_passes):
             k_cur = min(k_tile, k_total - kp * k_tile)
@@ -600,7 +604,8 @@ def _solve_linear_physics_strict(
                 )
                 b_tile_ddr = b_ddr_rd_next + b_ddr_wr_prev
                 b_mdma_l1_rd_tile = b_mdma_rd_tile * l1_wgt_fanout
-                b_tile_l1 = b_ddr_rd_next + b_mdma_l1_rd_tile + b_odma_wr_tile + b_ddr_wr_prev
+                b_tile_l1 = (b_ddr_rd_next + b_mdma_l1_rd_tile + b_ddr_wr_prev
+                             + (0.0 if om.online_fifo_fusion.enabled else b_odma_wr_tile))
 
                 total_ddr_rd += b_ddr_rd_next
                 total_ddr_wr += b_ddr_wr_prev
@@ -679,6 +684,8 @@ def _solve_linear_physics_strict(
                     total_ddr_wr += last_out_bytes
                     total_l1_rd_out += last_out_bytes
 
+    if om.online_fifo_fusion.enabled:
+        total_l1_wr_out = 0.0
     total_l1_rd = total_l1_rd_act + total_l1_rd_wgt + total_l1_rd_out
     total_l1_wr = total_l1_wr_act + total_l1_wr_wgt + total_l1_wr_out
     total_l0_mdma = total_l0_mdma_act + total_l0_mdma_wgt
@@ -831,6 +838,7 @@ def _solve_linear_physics_strict(
                 op_unresolved_tbds=resolved_tbds,
                 _mac_core_override=576.0,
                 _suppress_interval=True,
+                row_alignment_per_slice=row_alignment_per_slice,
             )
             candidate_totals.append(opt_res.t_total)
         if bq_unresolved:
@@ -856,6 +864,7 @@ def _solve_linear_physics_strict(
                 is_external_output=is_external_output,
                 op_unresolved_tbds=resolved_tbds,
                 _suppress_interval=True,
+                row_alignment_per_slice=row_alignment_per_slice,
             )
             candidate_totals.append(restricted_res.t_total)
         t_interval = IntervalBound(
@@ -1001,15 +1010,71 @@ def _solve_non_mac_op(
     is_external_input: bool = True,
     is_external_output: bool = True,
     op_unresolved_tbds: frozenset[str] | None = None,
+    input_edges: tuple[TensorEdge, ...] = (),
+    output_edges: tuple[TensorEdge, ...] = (),
+    workload: WorkloadIR | None = None,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
     elems = float(op.vector_elements or (op.m_tokens * op.n_dim))
+    is_view = op.op_type in {"split_view", "last_token_view"}
     in_bytes = elems * op.act_bytes_per_elem
     out_bytes = elems * op.out_bytes_per_elem
 
     ddr_rd = in_bytes if input_residency == ResidencyState.MATERIALIZED_DDR else 0.0
     ddr_wr = out_bytes if output_residency == ResidencyState.MATERIALIZED_DDR else 0.0
+    if input_edges:
+        in_bytes = sum(edge.logical_bytes for edge in input_edges)
+        ddr_rd = sum(edge.logical_bytes for edge in input_edges
+                     if edge.residency_state == ResidencyState.MATERIALIZED_DDR)
+    if output_edges:
+        # Each output tensor is written once even when several consumers read it.
+        tensors = {}
+        for edge in output_edges:
+            tensors.setdefault(edge.tensor_id, []).append(edge)
+        out_bytes = sum(max(edge.logical_bytes for edge in group) for group in tensors.values())
+        ddr_wr = sum(max(edge.logical_bytes for edge in group) for group in tensors.values()
+                     if any(edge.residency_state == ResidencyState.MATERIALIZED_DDR for edge in group))
+    attention_macs = 0
+    matrix_cycles = 0.0
+    historical_kv = 0
+    reduction_bytes = 0
+    if op.op_type in {"causal_flash_attention", "split_kv_attention",
+                      "attention_sigmoid_gate"}:
+        if workload is None:
+            raise ValueError("Attention requires workload sequence and KV context")
+        # QK and AV, with the causal diagonal included for prefill. The graph
+        # width is Hq*dh. Historical K/V has two KV heads of width 128.
+        pairs = (workload.seq_len * (workload.seq_len + 1) // 2
+                 if op.op_type in {"causal_flash_attention", "attention_sigmoid_gate"} and not workload.kv_len
+                 else workload.kv_len + 1)
+        attention_macs = workload.batch_size * 2 * op.n_dim * pairs
+        historical_kv = workload.batch_size * workload.kv_len * 2 * 2 * 128 * 2
+        in_bytes += historical_kv
+        ddr_rd += historical_kv
+        if op.op_type == "split_kv_attention" or (op.op_type == "attention_sigmoid_gate" and workload.kv_len):
+            # FP32 partial output and two LSE statistics per query head.
+            reduction_bytes = workload.batch_size * (op.n_dim // 128) * 130 * 4 * cfg.num_slices
+    if is_view:
+        # Views carry dependency metadata and alias the source allocation.
+        # Consumers account for their actual reads.
+        elems = in_bytes = out_bytes = ddr_rd = ddr_wr = 0.0
+    if op.op_type == "embedding":
+        # Only selected vocabulary rows are fetched. The complete table remains
+        # in parameter scope without becoming per-request memory traffic.
+        in_bytes = op.m_tokens * op.n_dim * op.quant_format.weight_bytes_per_param
+        ddr_rd = in_bytes
+    norm_weights = ((op.param_count if op.param_count is not None else op.n_dim) * op.quant_format.weight_bytes_per_param
+                    if op.op_type in {"rmsnorm", "residual_add_rmsnorm"} else 0.0)
+    kv_write = 0.0
+    if op.op_type in {"kv_append", "rope_kv_append"}:
+        # Frozen MiniCPM5 has two KV heads of width 128, K and V, in BF16.
+        kv_write = op.m_tokens * 2 * 2 * 128 * 2
+    # Materialization already writes the current KV (or the combined QKV tensor).
+    extra_kv_write = max(0.0, kv_write - ddr_wr)
+    ddr_wr += extra_kv_write
+    out_bytes += extra_kv_write
+    ddr_rd += norm_weights
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1019,7 +1084,12 @@ def _solve_non_mac_op(
     )
 
     t_ddr = ddr_tot / hw.active_ddr_bw_eff if ddr_tot > 0 else 0.0
-    t_l1 = (in_bytes + out_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    fifo_input = (sum(edge.logical_bytes for edge in input_edges
+                      if edge.residency_state == ResidencyState.FUSED_ONLINE_FIFO)
+                  if input_edges else
+                  (in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0))
+    l1_input = in_bytes - fifo_input
+    t_l1 = (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1029,8 +1099,23 @@ def _solve_non_mac_op(
     if op.engine_hint == EngineType.VAE:
         slices = cfg.num_slices
         # Nonlinear transcendental ops (silu/sigmoid/rmsnorm/rope) take ~4 vector instructions per element
-        ops_per_elem = 4.0 if op.op_type in {"silu", "sigmoid", "rmsnorm", "rope", "softmax"} else 1.0
+        vector_instructions = {
+            "silu": 4.0, "sigmoid": 4.0, "rmsnorm": 4.0,
+            "rope": 4.0, "softmax": 4.0,
+            "swiglu": 5.0, "packed_swiglu": 5.0,
+            "sigmoid_mul": 5.0, "residual_add_rmsnorm": 5.0,
+            "sigmoid_bias": 5.0, "gather_normalize_scale": 7.0,
+        }
+        ops_per_elem = vector_instructions.get(op.op_type, 1.0)
         vec_ops = elems * ops_per_elem
+        if op.op_type == "rope_kv_append":
+            # Only Q and K are rotated. V is copied into the append buffer.
+            vec_ops = op.m_tokens * ((op.n_dim - 256) * 4 + 256)
+        if attention_macs:
+            # Softmax works on Hq scores for every query/key pair.
+            vec_ops = workload.batch_size * (op.n_dim // 128) * pairs * 4
+            if op.op_type == "attention_sigmoid_gate":
+                vec_ops += elems * 5
         if (
             run_mode == RunMode.SCENARIO
             and "vae_elem_per_cycle_per_slice" in assumption_overrides
@@ -1062,6 +1147,10 @@ def _solve_non_mac_op(
                 interval_param = "trans_l1_bw_bytes"
         bottleneck = BottleneckLabel.DISPATCH_LAYOUT_OVERHEAD
         peak_rate = 128.0
+    elif op.engine_hint in {EngineType.LDMA0, EngineType.LDMA1}:
+        t_comp = 0.0
+        peak_rate = 1.0
+        bottleneck = BottleneckLabel.STEADY_DDR_WEIGHT
     else:
         # RVV fallback
         if (
@@ -1069,7 +1158,8 @@ def _solve_non_mac_op(
             and "rvv_fallback_cycles" in assumption_overrides
             and assumption_overrides["rvv_fallback_cycles"] is not None
         ):
-            t_comp = float(assumption_overrides["rvv_fallback_cycles"])  # type: ignore[arg-type]
+            value = assumption_overrides["rvv_fallback_cycles"]
+            t_comp = 0.0 if value == "parametric_excluded" else float(value)  # type: ignore[arg-type]
         else:
             t_low_comp, t_high_comp = 256.0, 4096.0
             t_comp = t_high_comp
@@ -1078,10 +1168,22 @@ def _solve_non_mac_op(
         bottleneck = BottleneckLabel.COMPUTE_VECTOR_SFU
         peak_rate = 1.0
 
+    matrix_peak = float(hw.theoretical_peak.core_tae_peak_macs(QuantFormat.W16A16))
+    if attention_macs:
+        # Attention's matrix work uses BF16 TAE throughput. The vector phase
+        # remains exposed in this Level 1 serialized analytical schedule.
+        matrix_cycles = attention_macs / matrix_peak
+        t_comp += matrix_cycles
+        if t_low_comp is not None and t_high_comp is not None:
+            t_low_comp += matrix_cycles
+            t_high_comp += matrix_cycles
+        bottleneck = BottleneckLabel.COMPUTE_TENSOR
+
     t_overlap_lb = max(
+        matrix_cycles,
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
-        (in_bytes + out_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
+        (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
     t_total = max(t_comp, t_ddr, t_l1, t_overlap_lb)
     if interval_param is not None and t_low_comp is not None and t_high_comp is not None:
@@ -1093,35 +1195,36 @@ def _solve_non_mac_op(
             parameter=interval_param,
         )
 
+    matrix_util = matrix_cycles / t_total if attention_macs else None
     dual_util = DualMacUtilization(
-        is_mac_op=False,
-        eta_eff_engine=None,
-        eta_exec_engine=None,
-        eta_shape=None,
-        eta_eff_core_tae=None,
-        eta_exec_core_tae=None,
-        useful_macs=0,
-        executed_padded_macs=0,
-        engine_peak_macs_per_cycle=0.0,
+        is_mac_op=bool(attention_macs),
+        eta_eff_engine=matrix_util,
+        eta_exec_engine=matrix_util,
+        eta_shape=1.0 if attention_macs else None,
+        eta_eff_core_tae=matrix_util,
+        eta_exec_core_tae=matrix_util,
+        useful_macs=attention_macs,
+        executed_padded_macs=attention_macs,
+        engine_peak_macs_per_cycle=matrix_peak if attention_macs else 0.0,
         core_tae_peak_macs_per_cycle=float(hw.theoretical_peak.core_tae_peak_macs(op.quant_format)),
-        vector_or_bw_util=min(1.0, t_comp / t_total) if t_total > 0 else 0.0,
+        vector_or_bw_util=min(1.0, (t_comp - matrix_cycles) / t_total) if t_total > 0 else 0.0,
     )
 
     ledger = ThreeLevelTrafficLedger(
-        l1_logical_bytes={"Act": in_bytes, "Wgt": 0.0, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
+        l1_logical_bytes={"Act": in_bytes, "Wgt": norm_weights, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
         l3_phys_mem_rd_bytes={
-            "DDR": {"Act": ddr_rd, "Wgt": 0.0, "Out": 0.0},
-            "L1": {"Act": in_bytes, "Wgt": 0.0, "Out": ddr_wr},
+            "DDR": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": 0.0},
+            "L1": {"Act": l1_input, "Wgt": norm_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
             "DDR": {"Act": 0.0, "Wgt": 0.0, "Out": ddr_wr},
-            "L1": {"Act": ddr_rd, "Wgt": 0.0, "Out": out_bytes},
+            "L1": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": out_bytes, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_reconciliation_terms={
             "DDR": {
-                "fused_elim": (in_bytes - ddr_rd) + (out_bytes - ddr_wr),
+                "fused_elim": (in_bytes + norm_weights - ddr_rd) + (out_bytes - ddr_wr),
                 "cache_hit": 0.0,
                 "reload": 0.0,
                 "pad_align": 0.0,
@@ -1130,9 +1233,9 @@ def _solve_non_mac_op(
         },
         l4_link_bytes={
             "DDR": ddr_tot,
-            "L1": in_bytes + out_bytes + ddr_rd + ddr_wr,
+            "L1": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
-            "Online_FIFO": in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0,
+            "Online_FIFO": fifo_input,
         },
     )
 
@@ -1152,13 +1255,13 @@ def _solve_non_mac_op(
         op_type=op.op_type,
         engine=op.engine_hint.value,
         solver_mode=SolverMode.PHYSICS_STRICT,
-        is_mac_op=False,
-        t_useful_compute=0.0,
-        t_tae_executed=0.0,
+        is_mac_op=bool(attention_macs),
+        t_useful_compute=matrix_cycles,
+        t_tae_executed=matrix_cycles,
         t_prologue=0.0,
         t_steady=t_total,
         t_epilogue=0.0,
-        t_unhidden=t_total,
+        t_unhidden=t_total - matrix_cycles,
         t_total=t_total,
         t_overlap_lb=t_overlap_lb,
         ddr_read_bytes=ddr_rd,
@@ -1171,23 +1274,100 @@ def _solve_non_mac_op(
         s_hiding_line_ddr=0.0,
         s_hiding_line_l0=0.0,
         dual_mac_util=dual_util,
-        capacity_budgets=_build_capacity_budgets(op, om, hw),
+        capacity_budgets=_build_capacity_budgets(
+            op, om, hw, 2 * sum(edge.ldma_staging_tile_bytes for edge in (*input_edges, *output_edges)
+                                 if edge.residency_state == ResidencyState.MATERIALIZED_DDR)
+            if op.engine_hint == EngineType.TRANS else 0),
         traffic_ledger=ledger,
         primary_bottleneck=bottleneck,
         coverage_tag=CoverageTag.EXTRAPOLATED,
         t_total_interval=t_interval,
         evidence_ids={"total_cycles": ev_tot.evidence_id},
     )
-    mandatory_ddr_non_mac = (in_bytes if is_external_input else 0.0) + (out_bytes if is_external_output else 0.0)
+    mandatory_ddr_non_mac = ((in_bytes if is_external_input else historical_kv)
+                             + norm_weights + (out_bytes if is_external_output else kv_write))
     res_work = {
-        "compute_cycles": elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
+        "compute_cycles": max(elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0, matrix_cycles),
+        "useful_matrix_cycles": matrix_cycles,
         "ddr_bytes": ddr_tot,
-        "l1_bytes": in_bytes + out_bytes + ddr_rd + ddr_wr,
+        "l1_bytes": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
         "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }
-    wf_parts = {"t1": 0.0, "t2": 0.0, "t3": 0.0, "t4": 0.0, "t5": 0.0, "t6": t_total}
+    wf_parts = {key: matrix_cycles for key in ("t1", "t2", "t3", "t4", "t5")}
+    wf_parts["t6"] = t_total - matrix_cycles
     return op_res, res_work, wf_parts
+
+
+def _solve_grouped_linear(
+    op: OperatorNode, om: OperatorMapping, hw: HardwarePerformanceIR, mapping: MappingIR,
+    registry: EvidenceRegistry, *, workload: WorkloadIR, run_mode: RunMode,
+    assumption_overrides: dict[str, object], input_residency: ResidencyState,
+    output_residency: ResidencyState, is_external_input: bool, is_external_output: bool,
+    op_unresolved_tbds: frozenset[str],
+) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
+    """Execute each nonempty expert with its own row alignment and weights."""
+    if workload.moe_spec is None:
+        raise ValueError("Grouped linear requires MoESpec")
+    histogram = workload.moe_spec.expert_tokens_exec
+    if sum(histogram) != op.m_tokens or not any(histogram):
+        raise ValueError("Grouped linear rows must equal executed expert assignments")
+    solved = {}
+    for rows in sorted(set(histogram) - {0}):
+        expert = replace(op, op_id=f"{op.op_id}.rows_{rows}", op_type="linear",
+                         m_tokens=rows, param_count=op.k_dim * op.n_dim)
+        solved[rows] = _solve_linear_physics_strict(
+            expert, replace(om, op_id=expert.op_id), hw, mapping, registry, run_mode=run_mode,
+            row_alignment_per_slice=hw.tae_efficiency.m_align_slice,
+            assumption_overrides=assumption_overrides, input_residency=input_residency,
+            output_residency=output_residency, is_external_input=is_external_input,
+            is_external_output=is_external_output, op_unresolved_tbds=op_unresolved_tbds,
+        )
+    parts = [solved[rows] for rows in histogram if rows]
+    results = [part[0] for part in parts]
+
+    def sum_maps(maps):
+        keys = set().union(*(value.keys() for value in maps))
+        return {key: (sum_maps([value.get(key, {}) for value in maps])
+                      if isinstance(next(value[key] for value in maps if key in value), dict)
+                      else sum(value.get(key, 0.0) for value in maps)) for key in sorted(keys)}
+
+    total = sum(result.t_total for result in results)
+    useful = sum(result.dual_mac_util.useful_macs for result in results)
+    padded = sum(result.dual_mac_util.executed_padded_macs for result in results)
+    util = results[0].dual_mac_util
+    peak = util.engine_peak_macs_per_cycle
+    core_peak = util.core_tae_peak_macs_per_cycle
+    util = replace(util, useful_macs=useful, executed_padded_macs=padded,
+                   eta_eff_engine=useful / peak / total, eta_exec_engine=padded / peak / total,
+                   eta_shape=useful / padded, eta_eff_core_tae=useful / core_peak / total,
+                   eta_exec_core_tae=padded / core_peak / total)
+    ledger = ThreeLevelTrafficLedger(**{
+        name: sum_maps([getattr(result.traffic_ledger, name) for result in results])
+        for name in ThreeLevelTrafficLedger.__dataclass_fields__
+    })
+    additive = ("t_useful_compute", "t_tae_executed", "t_prologue", "t_steady",
+                "t_epilogue", "t_unhidden", "t_overlap_lb", "ddr_read_bytes",
+                "ddr_write_bytes", "ddr_total_bytes")
+    metrics = {name: sum(getattr(result, name) for result in results) for name in additive}
+    interval = None
+    if any(result.t_total_interval is not None for result in results):
+        interval = IntervalBound(
+            low=sum(result.t_total_interval.low if result.t_total_interval else result.t_total for result in results),
+            high=sum(result.t_total_interval.high if result.t_total_interval else result.t_total for result in results),
+            nominal=total, unit="cycles", parameter="grouped_expert_tbds")
+    evidence = registry.register(namespace=op.op_id, metric_name="total_cycles", value=total,
+                                 unit="cycles", evidence_type=EvidenceType.ASSUMED,
+                                 source="grouped_expert_analytical_schedule",
+                                 coverage_tag=CoverageTag.EXTRAPOLATED, interval=interval)
+    result = replace(results[0], op_id=op.op_id, op_type=op.op_type, t_total=total,
+                     **metrics, dual_mac_util=util, traffic_ledger=ledger, t_total_interval=interval,
+                     ddr_avg_bw=metrics["ddr_total_bytes"] / total,
+                     capacity_budgets=tuple(max((result.capacity_budgets[index] for result in results),
+                                               key=lambda entry: entry.peak_bytes)
+                                            for index in range(len(results[0].capacity_budgets))),
+                     evidence_ids={"total_cycles": evidence.evidence_id})
+    return result, sum_maps([part[1] for part in parts]), sum_maps([part[2] for part in parts])
 
 
 def solve_workload(
@@ -1201,8 +1381,21 @@ def solve_workload(
     active_tbd_item_ids: frozenset[str] | None = None,
 ) -> SubgraphSolveOutput:
     """Solve all operators in a WorkloadIR and assemble aggregate metrics, lower bounds, and waterfall components."""
-    in_edge_map = {e.dst_op: e.residency_state for e in workload.edges}
-    out_edge_map = {e.src_op: e.residency_state for e in workload.edges}
+    in_edges: dict[str, list[TensorEdge]] = {}
+    out_edges: dict[str, list[TensorEdge]] = {}
+    for edge in workload.edges:
+        in_edges.setdefault(edge.dst_op, []).append(edge)
+        out_edges.setdefault(edge.src_op, []).append(edge)
+
+    def residency(edges: list[TensorEdge]) -> ResidencyState:
+        # Any materialized dependency requires a DDR path. Preserve the stricter
+        # storage policy independently of the order in which edges were supplied.
+        states = {edge.residency_state for edge in edges}
+        if not states or ResidencyState.MATERIALIZED_DDR in states:
+            return ResidencyState.MATERIALIZED_DDR
+        if ResidencyState.RESIDENT_L1 in states:
+            return ResidencyState.RESIDENT_L1
+        return ResidencyState.FUSED_ONLINE_FIFO
     dst_ops = {e.dst_op for e in workload.edges}
     src_ops = {e.src_op for e in workload.edges}
 
@@ -1215,21 +1408,26 @@ def solve_workload(
     sum_t4 = 0.0
     sum_t5 = 0.0
     sum_non_mac = 0.0
-    sum_low = 0.0
-    sum_high = 0.0
     has_interval = False
 
     for op in workload.operators:
         om = mapping.mapping_for(op.op_id)
-        in_res = in_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
-        out_res = out_edge_map.get(op.op_id, ResidencyState.MATERIALIZED_DDR)
+        in_res = residency(in_edges.get(op.op_id, []))
+        out_res = residency(out_edges.get(op.op_id, []))
         is_ext_in = op.op_id not in dst_ops
         is_ext_out = op.op_id not in src_ops
         op_unresolved_tbds = _effective_unresolved_tbds(
             op, om, run_mode, assumption_overrides, active_tbd_item_ids
         )
 
-        if op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
+        if op.op_type == "grouped_linear":
+            res, work, wf = _solve_grouped_linear(
+                op, om, hw, mapping, registry, workload=workload, run_mode=run_mode,
+                assumption_overrides=assumption_overrides, input_residency=in_res,
+                output_residency=out_res, is_external_input=is_ext_in, is_external_output=is_ext_out,
+                op_unresolved_tbds=op_unresolved_tbds,
+            )
+        elif op.is_mac_op and mapping.solver_mode == SolverMode.V6_COMPAT:
             res, work, wf = _solve_linear_v6_compat(
                 op,
                 om,
@@ -1252,6 +1450,8 @@ def solve_workload(
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
                 op_unresolved_tbds=op_unresolved_tbds,
+                row_alignment_per_slice=(hw.tae_efficiency.m_align_slice
+                                         if op.op_id.endswith((".shared_gate", ".shared_up", ".shared_down")) else 1),
             )
         else:
             res, work, wf = _solve_non_mac_op(
@@ -1266,29 +1466,29 @@ def solve_workload(
                 is_external_input=is_ext_in,
                 is_external_output=is_ext_out,
                 op_unresolved_tbds=op_unresolved_tbds,
+                input_edges=tuple(in_edges.get(op.op_id, ())),
+                output_edges=tuple(out_edges.get(op.op_id, ())),
+                workload=workload,
             )
 
         op_results.append(res)
         per_op_work[op.op_id] = work
 
-        if op.is_mac_op:
+        if res.is_mac_op:
             sum_t1 += wf["t1"]
             sum_t2 += wf["t2"]
             sum_t3 += wf["t3"]
             sum_t4 += wf["t4"]
             sum_t5 += wf["t5"]
-        else:
+        if not op.is_mac_op:
             sum_non_mac += wf["t6"]
 
         if res.t_total_interval is not None:
             has_interval = True
-            sum_low += res.t_total_interval.low
-            sum_high += res.t_total_interval.high
-        else:
-            sum_low += res.t_total
-            sum_high += res.t_total
 
-    total_cycles = sum(r.t_total for r in op_results)
+    total_cycles = math.fsum(r.t_total for r in op_results)
+    sum_low = math.fsum(r.t_total_interval.low if r.t_total_interval else r.t_total for r in op_results)
+    sum_high = math.fsum(r.t_total_interval.high if r.t_total_interval else r.t_total for r in op_results)
     # 1 GHz => 1e6 cycles = 1 ms
     total_time_ms = total_cycles / (hw.configured_spec.clock_ghz * 1e6)
 

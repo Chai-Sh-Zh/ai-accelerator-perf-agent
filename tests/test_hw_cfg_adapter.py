@@ -26,6 +26,7 @@ def _safe_is_hw_cfg_repo(cand: Path) -> bool:
     try:
         return (
             cand.is_dir()
+            and ((cand / ".git").exists() or (cand / "SNAPSHOT_MANIFEST.json").exists())
             and (cand / "hardware_spec.h").exists()
             and (cand / "tools" / "check.sh").exists()
         )
@@ -49,13 +50,6 @@ def _discover_live_hw_cfg(search_parent: Path | None = None) -> Path | None:
         return None
     for preferred_name in ("hw_cfg_gerrit_work", "hw_cfg"):
         cand = repo_parent / preferred_name
-        if _safe_is_hw_cfg_repo(cand):
-            return cand
-    try:
-        entries = sorted(repo_parent.iterdir())
-    except OSError:
-        return None
-    for cand in entries:
         if _safe_is_hw_cfg_repo(cand):
             return cand
     return None

@@ -75,6 +75,16 @@ class TestConservationAndAttribution(unittest.TestCase):
         self.assertFalse(rep_bad_moe.all_passed)
         self.assertIn("GATE2_2_MOE_3STAGE", rep_bad_moe.blocking_failures)
 
+        # Removing the specification must fail even when the graph has no edges.
+        grouped = replace(wl.operators[0], op_type="grouped_linear")
+        missing_spec = replace(wl, operators=(grouped,), edges=(), moe_spec=None)
+        report = self.conservator.validate(
+            workload=missing_spec, hw=self.hw, solver_mode=SolverMode.PHYSICS_STRICT,
+            operator_results=out.operator_results, aggregate_mac_util=out.aggregate_mac_util,
+            lower_bounds=out.lower_bounds, total_cycles=out.total_cycles,
+        )
+        self.assertIn("GATE2_2_MOE_3STAGE", report.blocking_failures)
+
         # Broken parameter closure -> Gate 2 MUST fail
         wl_bad_param = replace(wl, expected_total_params=wl.expected_total_params + 1)
         rep_bad_param = self.conservator.validate(

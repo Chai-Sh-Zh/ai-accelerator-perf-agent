@@ -56,6 +56,8 @@
       "additionalProperties": { "type": "string", "minLength": 64 }
     },
     "deterministic_signature": { "type": "string", "minLength": 64 },
+    "assumption_overrides": { "type": "object" },
+    "reference_commit": { "type": ["string", "null"] },
     "replay_command": { "type": "string" }
   }
 }

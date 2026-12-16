@@ -52,6 +52,14 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic AI accelerator performance modeling CLI (Phase 1A)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    minicpm = sub.add_parser("minicpm5", help="Export the M1b prediction series, evidence and lower bounds")
+    minicpm.add_argument("--out-dir", type=Path, required=True)
+    minicpm.add_argument("--reference-dir", type=Path, help="Optional pinned arch_model checkout")
+    minicpm.add_argument("--linear-diagnostics", action="store_true", help="Run typed linear subset diagnostics")
+    minicpm.add_argument("--mode", choices=("official", "scenario"), default="scenario")
+    minicpm.add_argument("--alpha", type=float, default=1.0)
+    minicpm.add_argument("--chunk-size", type=int, default=None)
+    minicpm.add_argument("--override", action="append", default=[])
 
     run_p = sub.add_parser("run", help="Run deterministic performance analysis and export IR + reports")
     run_p.add_argument(
@@ -86,6 +94,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "minicpm5":
+        from perf_agent.orchestrator.minicpm5 import deliver_minicpm5
+
+        result = deliver_minicpm5(args.out_dir, reference_dir=args.reference_dir,
+                                  include_linear_diagnostics=args.linear_diagnostics,
+                                  run_mode=RunMode(args.mode), alpha=args.alpha,
+                                  chunk_size=args.chunk_size,
+                                  assumption_overrides=_parse_overrides(args.override))
+        print(json.dumps({"verdict": result["result_verdict"], "out_dir": str(args.out_dir)}))
+        return 0 if result["result_verdict"] in {"COMPLETE", "PARTIAL"} else 1
 
     if args.command == "verify-hw-cfg":
         hw_ir = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)

@@ -5,9 +5,31 @@
   "description": "Canonical Workload IR schema (Section 4.1) for AI Accelerator Performance Agent (or Tier C missing placeholder).",
   "oneOf": [
     { "$ref": "#/$defs/WorkloadIRDocument" },
-    { "$ref": "#/$defs/TierCMissingPlaceholder" }
+    { "$ref": "#/$defs/TierCMissingPlaceholder" },
+    { "$ref": "#/$defs/WorkloadSeries" }
   ],
   "$defs": {
+    "WorkloadSeries": {
+      "type": "object", "additionalProperties": false,
+      "required": ["workload_id", "source_id", "config_hash", "slices"],
+      "properties": {
+        "workload_id": { "const": "minicpm5_series" },
+        "source_id": { "type": "string", "minLength": 1 },
+        "config_hash": { "type": "string", "minLength": 64 },
+        "slices": {
+          "type": "array", "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["slice", "run_id", "batch", "sequence", "past", "alpha", "template"],
+            "properties": {
+              "slice": { "type": "string" }, "run_id": { "type": "string" },
+              "batch": { "type": "integer", "minimum": 1 }, "sequence": { "type": "integer", "minimum": 1 },
+              "past": { "type": "integer", "minimum": 0 }, "alpha": { "type": "number", "minimum": 1, "maximum": 10 },
+              "template": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
     "TierCMissingPlaceholder": {
       "type": "object",
       "additionalProperties": false,
@@ -149,7 +171,8 @@
         "logical_bytes": { "type": "number", "minimum": 0 },
         "residency_state": { "$ref": "#/$defs/ResidencyState" },
         "requires_multi_pass_reduction": { "type": "boolean" },
-        "reduction_row_bytes": { "type": "integer", "minimum": 0 }
+        "reduction_row_bytes": { "type": "integer", "minimum": 0 },
+        "ldma_staging_tile_bytes": { "type": "integer", "minimum": 0 }
       }
     },
     "MoESpec": {

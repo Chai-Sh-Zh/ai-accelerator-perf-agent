@@ -237,3 +237,4 @@ class RunManifest:
     artifact_sha256: dict[str, str]
     deterministic_signature: str
     replay_command: str
+    assumption_overrides: dict[str, object] = field(default_factory=dict)
