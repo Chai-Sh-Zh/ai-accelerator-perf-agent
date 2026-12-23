@@ -1,4 +1,5 @@
 """MiniCPM5 logical operator graph with explicit tensor dependencies."""
+import re
 from dataclasses import replace
 
 from perf_agent.adapters.model_topology_adapter import load_minicpm5_topology
@@ -11,7 +12,12 @@ from perf_agent.ir.workload import MoESpec, OperatorNode, TensorEdge, WorkloadIR
 def build_minicpm5_graph(hw: HardwarePerformanceIR, *, batch: int = 1, sequence: int = 4096,
                          past: int = 0, alpha: float = 1.0,
                          chunk_size: int | None = None,
-                         fusion_mask_7bit: tuple[bool, ...] = (False,) * 7) -> WorkloadIR:
+                         fusion_mask_7bit: tuple[bool, ...] = (False,) * 7,
+                         routing_histograms: tuple[tuple[int, ...], ...] | None = None,
+                         routing_dataset_id: str | None = None,
+                         routing_dataset_sha256: str | None = None,
+                         routing_source: str | None = None,
+                         routing_split: str | None = None) -> WorkloadIR:
     """Describe a prefill or one decode step. Grouped weights count all static experts."""
     if type(batch) is not int or batch < 1 or type(sequence) is not int or sequence < 1:
         raise ValueError('positive integer batch and sequence required')
@@ -26,11 +32,37 @@ def build_minicpm5_graph(hw: HardwarePerformanceIR, *, batch: int = 1, sequence:
     fuse_residual_norm, fuse_qkv, fuse_rope_append, fuse_attention_gate, fuse_router, fuse_swiglu, fuse_scatter = fusion_mask_7bit
     t = load_minicpm5_topology()
     rows = batch * sequence
-    route = routing_summary(rows, alpha, hw=hw)
-    histogram = route['representative_execution_histogram']
-    moe = MoESpec(batch_seq_lens=(sequence,) * batch, expert_tokens_logical=histogram,
-                  expert_tokens_exec=histogram, shared_tokens_logical=rows, shared_tokens_exec=rows,
-                  m_align_slice=hw.tae_efficiency.m_align_slice, skew_alpha=alpha)
+    if routing_histograms is None:
+        route = routing_summary(rows, alpha, hw=hw)
+        histogram = route['representative_execution_histogram']
+        layer_histograms = ()
+    else:
+        if (not isinstance(routing_histograms, tuple) or len(routing_histograms) != t.layers - 1
+                or any(not isinstance(histogram, tuple) or len(histogram) != t.experts
+                       or any(type(count) is not int or count < 0 for count in histogram)
+                       or sum(histogram) != rows * t.top_k
+                       or any(count > rows for count in histogram)
+                       for histogram in routing_histograms)):
+            raise ValueError('Expected one conserved expert histogram for each of the 27 MoE layers')
+        if not all(isinstance(value, str) and value.strip() for value in
+                   (routing_dataset_id, routing_dataset_sha256, routing_source, routing_split)):
+            raise ValueError('Captured routing requires complete dataset provenance')
+        if (re.fullmatch(r'[0-9a-f]{64}', routing_dataset_sha256) is None
+                or routing_source not in {'inference', 'synthetic'}
+                or routing_split not in {'train', 'validation', 'test'}):
+            raise ValueError('Captured routing requires valid SHA-256, source and split provenance')
+        layer_histograms = routing_histograms
+        # MoESpec retains representative fields for compatibility with the
+        # analytical solver. Grouped GEMM itself consumes each layer's histogram.
+        histogram = layer_histograms[0]
+        alpha = max(max(counts) * t.experts / sum(counts) for counts in routing_histograms)
+    representative_histogram = (layer_histograms[0] if layer_histograms else histogram)
+    moe = MoESpec(batch_seq_lens=(sequence,) * batch, expert_tokens_logical=representative_histogram,
+                  expert_tokens_exec=representative_histogram, shared_tokens_logical=rows, shared_tokens_exec=rows,
+                  m_align_slice=hw.tae_efficiency.m_align_slice, skew_alpha=alpha,
+                  layer_histograms=layer_histograms, routing_dataset_id=routing_dataset_id,
+                  routing_dataset_sha256=routing_dataset_sha256, routing_source=routing_source,
+                  routing_split=routing_split)
     ops, edges = [], []
     sizes = {}
     prefix = ''

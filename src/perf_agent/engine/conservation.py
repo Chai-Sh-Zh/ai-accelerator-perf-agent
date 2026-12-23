@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from perf_agent.ir.base import EPS_REL, ResidencyState, SolverMode
 from perf_agent.ir.hardware import HardwarePerformanceIR
@@ -44,6 +45,21 @@ def _check_moe_three_stage(moe: MoESpec, num_slices: int) -> tuple[bool, str]:
     if moe.shared_tokens_exec != expected_shared:
         return False, f"Execution shared tokens {moe.shared_tokens_exec} != E_shared*T_valid ({expected_shared})"
 
+    if moe.layer_histograms:
+        if len(moe.layer_histograms) != 27:
+            return False, f"Captured MiniCPM5 routing has {len(moe.layer_histograms)} layer histograms, expected 27"
+        if (not isinstance(moe.routing_dataset_id, str) or not moe.routing_dataset_id.strip()
+                or not isinstance(moe.routing_dataset_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", moe.routing_dataset_sha256) is None
+                or moe.routing_source not in {"inference", "synthetic"}
+                or moe.routing_split not in {"train", "validation", "test"}):
+            return False, "Captured MiniCPM5 routing requires a dataset ID, SHA-256 and source/split provenance"
+        for layer, counts in enumerate(moe.layer_histograms, 1):
+            if (len(counts) != moe.num_experts
+                    or any(type(n) is not int or not 0 <= n <= t_valid for n in counts)
+                    or sum(counts) != expected_routed):
+                return False, f"Layer {layer} routing histogram violates distinct top-k or token conservation"
+
     # Hardware padded check (must be >= exec and aligned to slices * M_align_slice)
     m_align = max(1, moe.m_align_slice)
     total_padded = 0
@@ -53,11 +69,13 @@ def _check_moe_three_stage(moe: MoESpec, num_slices: int) -> tuple[bool, str]:
             return False, f"Hardware padded tokens ({s_pad}) < exec ({s_exec})"
         total_padded += s_pad
 
+    per_layer = (f", per-layer routed totals={[sum(counts) for counts in moe.layer_histograms]}"
+                 if moe.layer_histograms else "")
     return (
         True,
         f"MoE 3-stage closed: T_valid={t_valid}, batch_pad={t_batch_pad}, "
         f"logical={sum_logical}+{moe.shared_tokens_logical}={sum_logical + moe.shared_tokens_logical}, "
-        f"exec={sum_exec}+dropped={moe.dropped_tokens}, hw_padded={total_padded}.",
+        f"exec={sum_exec}+dropped={moe.dropped_tokens}, hw_padded={total_padded}{per_layer}.",
     )
 
 
@@ -131,12 +149,18 @@ class ConservationValidator:
                     break
             if moe_ok and workload.moe_spec:
                 alignment = hw.configured_spec.num_slices * hw.tae_efficiency.m_align_slice
-                rows = sum(math.ceil(n / alignment) * alignment for n in workload.moe_spec.expert_tokens_exec)
+                grouped_padding = {}
+                for op in workload.operators:
+                    if op.op_type == "grouped_linear":
+                        counts = workload.moe_spec.execution_histogram(op.op_id)
+                        grouped_padding[op.op_id] = sum(
+                            math.ceil(n / alignment) * alignment for n in counts if n
+                        )
                 shared = math.ceil(workload.moe_spec.shared_tokens_exec / alignment) * alignment
-                moe_detail += f" shared_hw_padded={shared}."
+                moe_detail += f" shared_hw_padded={shared}, captured_grouped_hw_padded={grouped_padding}."
                 for res in operator_results:
                     op = by_id[res.op_id]
-                    expected_rows = rows if op.op_type == "grouped_linear" else shared
+                    expected_rows = grouped_padding.get(op.op_id, 0) if op.op_type == "grouped_linear" else shared
                     if ((op.op_type == "grouped_linear" or op.op_id.endswith((".shared_gate", ".shared_up", ".shared_down")))
                             and res.dual_mac_util.executed_padded_macs != expected_rows * op.k_dim * op.n_dim):
                         moe_ok, moe_detail = False, f"Executed MACs disagree with hardware padding for {op.op_id}"

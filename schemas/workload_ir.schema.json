@@ -198,7 +198,16 @@
         "shared_tokens_exec": { "type": "integer", "minimum": 0 },
         "m_align_slice": { "type": "integer", "minimum": 1 },
         "skew_alpha": { "type": "number", "minimum": 0 },
-        "capacity_factor": { "type": ["number", "null"], "minimum": 0 }
+        "capacity_factor": { "type": ["number", "null"], "minimum": 0 },
+        "layer_histograms": {
+          "type": "array", "maxItems": 27,
+          "items": { "type": "array", "minItems": 160, "maxItems": 160,
+            "items": { "type": "integer", "minimum": 0 } }
+        },
+        "routing_dataset_id": { "type": ["string", "null"] },
+        "routing_dataset_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "routing_source": { "type": ["string", "null"], "enum": ["inference", "synthetic", null] },
+        "routing_split": { "type": ["string", "null"], "enum": ["train", "validation", "test", null] }
       }
     }
   }

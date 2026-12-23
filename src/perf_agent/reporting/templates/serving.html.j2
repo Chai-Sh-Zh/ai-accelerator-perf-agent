@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Level 2 serving scenario</title>
+<style>
+body {font:15px/1.55 system-ui,sans-serif; max-width:1100px; margin:2rem auto; padding:0 4vw; color:#132d40}
+h1,h2 {line-height:1.2; letter-spacing:-.02em; margin:1.2em 0 .5em}
+p,summary {overflow-wrap:anywhere} small,footer {color:#496479} summary {cursor:pointer}
+header {border-bottom:2px solid #156458; padding-bottom:.7rem}
+label {font-weight:600} select {padding:.4rem; max-width:60%; font-size:inherit}
+section {overflow:auto} table {border-collapse:collapse; width:100%}
+th,td {padding:.5rem; text-align:right; border-bottom:1px solid #dae4ea; white-space:nowrap; font-variant-numeric:tabular-nums}
+th:first-child,td:first-child {text-align:left} th {color:#395366}
+.badge {color:#803c09; background:#ffedc8; padding:.3em .5em; border-radius:3px}
+.track {display:grid; grid-template-columns:7rem minmax(4rem,1fr) 10rem; align-items:center; padding:.3rem 0; gap:.3rem}
+.track[hidden] {display:none} .lane {position:relative; height:1rem; background:#f0f4f7}
+.bar {position:absolute; height:100%; background:#3471c3; min-width:1px} .decode {background:#15826d}
+.time {text-align:right; font-variant-numeric:tabular-nums} article {border-bottom:1px solid #dae4ea}
+footer {margin-top:2rem} code {overflow-wrap:anywhere}
+@media(max-width:570px){.track {grid-template-columns:5rem minmax(2rem,1fr) 8rem; font-size:.85rem}}
+</style>
+</head>
+<body>
+<header>
+<span class="badge">{{ result.watermark }}</span> · {{ result.coverage_tag }} · {{ result.result_verdict }}
+<h1>Level 2 serving scenario</h1>
+<p>{{ result.source_id }} · {{ result.policy }} · {{ summary.request_count }} requests</p>
+<p><strong title="{{ ids.makespan_ns }}">{{ summary.makespan_ns }} ns</strong> elapsed ·
+<strong title="{{ ids.output_tokens_per_s }}">{{ '%.6f'|format(summary.output_tokens_per_s) }}</strong> output tokens/s ·
+<strong title="{{ ids.peak_kv_live_bytes }}">{{ summary.peak_kv_live_bytes }} B</strong> peak live KV ·
+<strong title="{{ ids.peak_kv_reserved_bytes }}">{{ summary.peak_kv_reserved_bytes }} B</strong> peak reserved KV</p>
+</header>
+<h2>Request percentiles</h2>
+<section><table>
+<thead><tr><th>Duration</th><th>P50 (ns)</th><th>P95 (ns)</th><th>P99 (ns)</th></tr></thead>
+<tbody>
+{% for metric, label in metrics.items() %}
+<tr><td>{{ label }}</td>
+{% for p in ('p50', 'p95', 'p99') %}
+<td title="{{ ids[metric ~ '.' ~ p] }}">{{ summary[metric][p] if summary[metric][p] is not none else 'N/A' }}</td>
+{% endfor %}
+</tr>
+{% endfor %}
+</tbody></table></section>
+<small>Nearest rank over the supplied requests. Mean TPOT excludes requests with zero decode steps. Hover over a percentile to see its evidence ID.</small>
+<h2>Batch timeline</h2>
+<label>Show batches for <select id="filter"><option value="">All requests</option>
+{% for row in result.requests %}<option value="{{ loop.index0 }}">{{ row.request_id }}</option>{% endfor %}</select></label>
+<p>Each row shows a scheduler iteration. Expand it for batch membership, token counts and memory usage.</p>
+{% for event in result.events %}
+<article>
+<details>
+<summary class="track"><span>{{ loop.index }} · {{ event.phase }}</span>
+<span class="lane"><span class="bar {{ event.phase }}" style="left:{{ (event.start_ns-origin)*100/summary.makespan_ns }}%;width:{{ (event.end_ns-event.start_ns)*100/summary.makespan_ns }}%"></span></span>
+<span class="time">{{ event.start_ns }}–{{ event.end_ns }} ns</span></summary>
+<p>Requests {{ event.request_ids|join(', ') }} · Query tokens {{ event.query_tokens }} · Past tokens {{ event.past_tokens }}<br>
+Live KV {{ event.kv_live_bytes }} B · Reserved KV {{ event.kv_reserved_bytes }} B</p>
+</details>
+</article>
+{% endfor %}
+<h2>Requests</h2>
+<section><table>
+<thead><tr><th>Request</th><th>Arrival (ns)</th><th>Cached tokens</th><th>Queue (ns)</th><th>TTFT (ns)</th><th>End to end (ns)</th><th>Mean TPOT (ns)</th></tr></thead>
+<tbody>{% for row in result.requests %}
+<tr><td>{{ row.request_id }}</td><td>{{ row.arrival_ns }}</td><td>{{ row.cached_tokens }}</td><td>{{ row.queue_ns }}</td>
+<td>{{ row.ttft_ns }}</td><td>{{ row.latency_ns }}</td><td>{{ row.avg_tpot_ns if row.avg_tpot_ns is not none else 'N/A' }}</td></tr>
+{% endfor %}</tbody>
+</table></section>
+<footer>These results describe a finite arrival trace with an explicit timing table. Hardware accuracy and production arrival statistics require separate validation.
+<p>Scenario SHA-256 <code>{{ result.scenario_hash }}</code></p></footer>
+<script>
+const requests = {{ result.requests|map(attribute='request_id')|list|tojson }};
+const batches = {{ result.events|map(attribute='request_ids')|list|tojson }};
+document.querySelector('#filter').addEventListener('change', function () {
+  const selected = this.value;
+  document.querySelectorAll('article').forEach((row, i) => {
+    row.hidden = selected !== '' && !batches[i].includes(requests[selected]);
+  });
+});
+</script>
+</body>
+</html>

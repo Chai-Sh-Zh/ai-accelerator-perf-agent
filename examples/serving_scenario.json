@@ -1,0 +1,22 @@
+{
+  "source_id": "synthetic-test-only",
+  "scheduler": {
+    "policy": "fifo_prefill_first",
+    "max_batch_size": 2,
+    "kv_capacity_bytes": 80,
+    "kv_bytes_per_token": 8,
+    "pinned_prefixes": {"system": 2}
+  },
+  "arrivals": [
+    {"request_id": "A", "arrival_ns": 0, "prompt_tokens": 4, "prefix_id": "system", "decode_steps": 2},
+    {"request_id": "B", "arrival_ns": 3, "prompt_tokens": 3, "prefix_id": "system", "decode_steps": 1},
+    {"request_id": "C", "arrival_ns": 4, "prompt_tokens": 1, "decode_steps": 0}
+  ],
+  "timings": [
+    {"phase": "prefill", "query_tokens": [2], "past_tokens": [2], "duration_ns": 10},
+    {"phase": "prefill", "query_tokens": [1], "past_tokens": [2], "duration_ns": 5},
+    {"phase": "decode", "query_tokens": [1,1], "past_tokens": [4,3], "duration_ns": 4},
+    {"phase": "prefill", "query_tokens": [1], "past_tokens": [0], "duration_ns": 7},
+    {"phase": "decode", "query_tokens": [1], "past_tokens": [5], "duration_ns": 3}
+  ]
+}

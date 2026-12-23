@@ -96,24 +96,15 @@ def evaluate_planning_parameters(
 
     # Tier B: Named runtime assumptions with mandatory sensitivity interval bands
     tb = hw.tier_b_assumptions
-    tier_b.append(
-        {
-            "tier": "Tier_B",
-            "field": "eta_l1",
-            "default": hw.active_eta_l1,
-            "interval": [tb.eta_l1_low, tb.eta_l1_high],
-            "evidence_type": EvidenceType.ASSUMED.value,
-        }
-    )
-    tier_b.append(
-        {
-            "tier": "Tier_B",
-            "field": "ddr_n_outstanding",
-            "default": hw.active_ddr_n_outstanding,
-            "interval": [tb.ddr_n_outstanding_low, tb.ddr_n_outstanding_high],
-            "evidence_type": EvidenceType.ASSUMED.value,
-        }
-    )
+    for name in ("eta_l1", "ddr_n_outstanding"):
+        if getattr(hw.measured_effective, name) is None:
+            tier_b.append({
+                "tier": "Tier_B",
+                "field": name,
+                "default": getattr(tb, name + "_default"),
+                "interval": [getattr(tb, name + "_low"), getattr(tb, name + "_high")],
+                "evidence_type": EvidenceType.ASSUMED.value,
+            })
 
     # Pending TBD / CONFLICTED governance under official vs scenario
     pending_by_id = {str(item.get("item_id")): item for item in hw.pending_items}

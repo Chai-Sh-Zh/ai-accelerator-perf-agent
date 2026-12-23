@@ -6,6 +6,14 @@ from perf_agent.engine.attribution import (
     build_seven_step_waterfall,
     classify_primary_bottleneck,
 )
+from perf_agent.engine.coarse_des import (
+    CoarseDESResult,
+    DESEvent,
+    DESTask,
+    schedule_workload,
+    simulate_tasks,
+    workload_tasks,
+)
 from perf_agent.engine.conservation import ConservationValidator
 from perf_agent.engine.legality import (
     BufferFootprint,
@@ -26,9 +34,23 @@ from perf_agent.engine.lower_bounds import (
 )
 from perf_agent.engine.tile_pipeline import SubgraphSolveOutput, solve_workload
 
+
+def scan_grid(*args, **kwargs):
+    """Lazily import the MiniCPM5-dependent sensitivity scanner.
+
+    Keeping this package export lazy avoids a cycle when the graph adapter
+    imports engine.moe_attention during module initialization.
+    """
+    from perf_agent.engine.sensitivity import scan_grid as _scan_grid
+
+    return _scan_grid(*args, **kwargs)
+
 __all__ = [
     "BufferFootprint",
     "ConservationValidator",
+    "CoarseDESResult",
+    "DESEvent",
+    "DESTask",
     "LegalityChecker",
     "LegalityResult",
     "LittlesLawDdrResult",
@@ -46,5 +68,9 @@ __all__ = [
     "compute_s_hiding_line_ddr",
     "compute_s_hiding_line_l0",
     "compute_three_layer_lower_bounds",
+    "schedule_workload",
+    "scan_grid",
+    "simulate_tasks",
     "solve_workload",
+    "workload_tasks",
 ]

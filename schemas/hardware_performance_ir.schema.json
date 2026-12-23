@@ -207,6 +207,10 @@
         "ddr_bw_eff_bytes": { "type": ["number", "null"], "minimum": 0 },
         "ddr_n_outstanding": { "type": ["integer", "null"], "minimum": 1 },
         "tae_vae_online_fifo_eff_bw": { "type": ["number", "null"], "minimum": 0 },
+        "ddr_latency_cycles": { "type": ["number", "null"], "minimum": 0 },
+        "tae_startup_cycles": { "type": ["number", "null"], "minimum": 0 },
+        "dve_startup_cycles": { "type": ["number", "null"], "minimum": 0 },
+        "vae_startup_cycles": { "type": ["number", "null"], "minimum": 0 },
         "source_trace_id": { "type": ["string", "null"] }
       }
     },

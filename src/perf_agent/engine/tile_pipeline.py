@@ -439,7 +439,7 @@ def _solve_linear_physics_strict(
 
     b_req = om.ddr_req_bytes or hw.tier_b_assumptions.ddr_req_bytes_default
     n_out = om.ddr_n_outstanding or hw.active_ddr_n_outstanding
-    l_ddr = cfg.ddr_latency_cycles
+    l_ddr = hw.active_ddr_latency_cycles
 
     b_a = op.act_bytes_per_elem
     b_w = op.quant_format.weight_bytes_per_param
@@ -466,7 +466,8 @@ def _solve_linear_physics_strict(
         if enable_desc
         else 0.0
     )
-    t_op_startup = float(hw.tier_b_assumptions.tae_op_startup_cycles) if enable_startup else 0.0
+    startup = hw.active_dve_startup_cycles if is_dve else hw.active_tae_startup_cycles
+    t_op_startup = startup if enable_startup else 0.0
     t_op_teardown = float(hw.tier_b_assumptions.tae_op_teardown_cycles) if enable_startup else 0.0
     t_k_split_drain = float(hw.tae_efficiency.k_split_drain_cycles) if k_passes > 1 else 0.0
 
@@ -581,7 +582,7 @@ def _solve_linear_physics_strict(
                         out_prev_bytes = float(s_cur * prev_n0) * b_o
                         b_odma_wr_tile += out_prev_bytes
                         if om.online_fifo_fusion.enabled:
-                            t_drain_sub = out_prev_bytes / float(cfg.online_fifo.link_bw_bytes_per_cycle)
+                            t_drain_sub = out_prev_bytes / hw.active_online_fifo_bw
                         else:
                             t_drain_sub = 0.0  # shadowed into L1 write bus
                     else:
@@ -659,7 +660,7 @@ def _solve_linear_physics_strict(
                 total_l1_wr_out += last_sub_out_bytes
 
                 if om.online_fifo_fusion.enabled:
-                    t_drain_last = last_sub_out_bytes / float(cfg.online_fifo.link_bw_bytes_per_cycle)
+                    t_drain_last = last_sub_out_bytes / hw.active_online_fifo_bw
                 elif not mapping.ideal_overhead_ref:
                     t_drain_last = last_sub_out_bytes / l1_bw_eff if l1_bw_eff > 0 else 0.0
                 else:
@@ -1013,6 +1014,7 @@ def _solve_non_mac_op(
     input_edges: tuple[TensorEdge, ...] = (),
     output_edges: tuple[TensorEdge, ...] = (),
     workload: WorkloadIR | None = None,
+    enable_startup: bool = True,
 ) -> tuple[OperatorResult, dict[str, float], dict[str, float]]:
     """Solve pure non-MAC operator (VAE / TRANS / RVV), emitting N/A MAC util & official TBD intervals."""
     cfg = hw.configured_spec
@@ -1185,11 +1187,13 @@ def _solve_non_mac_op(
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
         (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
-    t_total = max(t_comp, t_ddr, t_l1, t_overlap_lb)
+    startup = hw.active_vae_startup_cycles if enable_startup and op.engine_hint == EngineType.VAE and not is_view else 0.0
+    t_steady = max(t_comp, t_ddr, t_l1, t_overlap_lb)
+    t_total = startup + t_steady
     if interval_param is not None and t_low_comp is not None and t_high_comp is not None:
         t_interval = IntervalBound(
-            low=max(t_low_comp, t_ddr, t_l1, t_overlap_lb),
-            high=max(t_high_comp, t_ddr, t_l1, t_overlap_lb),
+            low=startup + max(t_low_comp, t_ddr, t_l1, t_overlap_lb),
+            high=startup + max(t_high_comp, t_ddr, t_l1, t_overlap_lb),
             nominal=t_total,
             unit="cycles",
             parameter=interval_param,
@@ -1258,8 +1262,8 @@ def _solve_non_mac_op(
         is_mac_op=bool(attention_macs),
         t_useful_compute=matrix_cycles,
         t_tae_executed=matrix_cycles,
-        t_prologue=0.0,
-        t_steady=t_total,
+        t_prologue=startup,
+        t_steady=t_steady,
         t_epilogue=0.0,
         t_unhidden=t_total - matrix_cycles,
         t_total=t_total,
@@ -1309,7 +1313,7 @@ def _solve_grouped_linear(
     """Execute each nonempty expert with its own row alignment and weights."""
     if workload.moe_spec is None:
         raise ValueError("Grouped linear requires MoESpec")
-    histogram = workload.moe_spec.expert_tokens_exec
+    histogram = workload.moe_spec.execution_histogram(op.op_id)
     if sum(histogram) != op.m_tokens or not any(histogram):
         raise ValueError("Grouped linear rows must equal executed expert assignments")
     solved = {}
@@ -1469,6 +1473,7 @@ def solve_workload(
                 input_edges=tuple(in_edges.get(op.op_id, ())),
                 output_edges=tuple(out_edges.get(op.op_id, ())),
                 workload=workload,
+                enable_startup=mapping.enable_op_startup_teardown and not mapping.ideal_overhead_ref,
             )
 
         op_results.append(res)

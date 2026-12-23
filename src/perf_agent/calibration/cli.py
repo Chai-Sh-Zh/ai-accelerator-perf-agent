@@ -1,0 +1,167 @@
+"""Command line adapters for independent trace calibration and routing captures."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+from pathlib import Path
+
+from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+from perf_agent.adapters.profiler_trace_adapter import load_traces
+from perf_agent.adapters.routing_trace_adapter import load_routing_dataset
+from perf_agent.calibration.core import (
+    CalibrationStore,
+    approve,
+    correction_summaries,
+    diagnose,
+    fit_calibration,
+    load_tier1,
+)
+from perf_agent.ir.base import OptimalityLevel, RunMode, SolverMode, canonical_json
+from perf_agent.ir.hardware import HardwarePerformanceIR
+from perf_agent.ir.mapping import MappingIR, OperatorMapping
+
+
+def add_tier1_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("Approved independent Tier 1 parameters (supply all four)")
+    group.add_argument("--calibration-store", type=Path, help="Directory containing calibration records")
+    group.add_argument("--calibration-version", help="Full SHA-256 version of an approved Tier 1 record")
+    group.add_argument("--cache-state", choices=("cold", "hot"), help="Device cache regime of this run")
+    group.add_argument("--sw-revision", help="Compiler/runtime revision of this run")
+
+
+def apply_tier1_options(args: argparse.Namespace, hw_ir: HardwarePerformanceIR) -> HardwarePerformanceIR:
+    options = (args.calibration_store, args.calibration_version, args.cache_state, args.sw_revision)
+    if all(value is None for value in options):
+        return hw_ir
+    if not all(options):
+        raise ValueError("Supply --calibration-store, --calibration-version, --cache-state and --sw-revision together")
+    if getattr(args, 'ideal_overhead_ref', False) or getattr(args, 'solver', None) == 'v6-compat':
+        raise ValueError("Tier 1 parameters require physics-strict prediction outside reference mode")
+    return load_tier1(hw_ir, store=args.calibration_store, version=args.calibration_version,
+                      cache_state=args.cache_state, sw_revision=args.sw_revision)
+
+
+def add_calibration_parser(sub: argparse._SubParsersAction) -> None:
+    calibrate = sub.add_parser("calibrate", help="Fit and persist an independent trace calibration record")
+    calibrate.add_argument("--trace", type=Path, required=True)
+    calibrate.add_argument("--out-store", type=Path, required=True)
+    calibrate.add_argument("--hw-cfg-dir", type=Path)
+    calibrate.add_argument("--reviewer", help="Publish after explicit Tier 0/1/2 checks are supplied")
+    calibrate.add_argument("--checks", type=Path, help="JSON array containing the three zero-regression checks")
+    calibrate.add_argument("--base-store", type=Path,
+                           help="Calibration store containing approved lower-tier base records")
+
+    routing = sub.add_parser("routing-stats", help="Validate per-layer MiniCPM5 routing and emit Workload IR")
+    routing.add_argument("--input", type=Path, required=True)
+    routing.add_argument("--out-dir", type=Path, required=True)
+    routing.add_argument("--sample-id")
+    routing.add_argument("--split", choices=("train", "validation", "test"))
+    routing.add_argument("--batch", type=int)
+    routing.add_argument("--sequence", type=int)
+    routing.add_argument("--past", type=int)
+    routing.add_argument("--hw-cfg-dir", type=Path)
+    routing.add_argument("--predict", action="store_true", help="Run the standard deterministic Gate 1-4 prediction")
+    add_tier1_options(routing)
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(canonical_json(value), encoding="utf-8")
+
+
+def run(args: argparse.Namespace) -> int:
+    if args.command == "calibrate":
+        hw = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)
+        record = fit_calibration(load_traces(args.trace), hw)
+        base_store = None
+        if args.reviewer is not None:
+            if args.checks is None:
+                raise ValueError("--reviewer requires --checks with Tier 0/1/2 evidence")
+            checks = json.loads(args.checks.read_text(encoding="utf-8"))
+            if not isinstance(checks, list):
+                raise ValueError("--checks must contain a JSON array of Tier 0/1/2 checks")
+            if {fit.tier for fit in record.fits} != {1}:
+                if args.base_store is None:
+                    raise ValueError('Upper-tier publication requires --base-store')
+                base_store = CalibrationStore(args.base_store)
+            record = approve(record, hw=hw, checks=tuple(checks), reviewer=args.reviewer,
+                             store=base_store)
+        elif args.checks is not None:
+            raise ValueError("--checks requires an explicit --reviewer")
+        store = CalibrationStore(args.out_store)
+        version = store.save(record)
+        payload = dict(version=version, approved=record.approved,
+                       configured_spec_sha256=record.configured_spec_sha256,
+                       hw_cfg_commit_sha=record.hw_cfg_commit_sha,
+                       groups=[fit.group for fit in record.fits],
+                       fits=record.fits,
+                       corrections=correction_summaries(record, hw=hw, store=base_store),
+                       diagnostics=[dict(trace_id=t.trace_id, evidence_id=t.evidence_id,
+                                         measured_device_cycles=t.cycles, steps=diagnose(t))
+                                    for t in record.traces],
+                       coverage_tag="extrapolated")
+        print(canonical_json(payload), end="")
+        return 0
+
+    dataset = load_routing_dataset(args.input)
+    first = dataset.rows[0]
+    split = args.split or first.split
+    split_first = next((row for row in dataset.rows if row.split == split), None)
+    if split_first is None:
+        raise ValueError(f"No samples in split {split!r}")
+    sample_id = args.sample_id or split_first.sample_id
+    sample_first = next((row for row in dataset.rows if row.sample_id == sample_id and row.split == split), None)
+    if sample_first is None:
+        raise ValueError(f"No sample {sample_id!r} in split {split!r}")
+    selected = dataset.sample(sample_id, split=split, batch=sample_first.batch if args.batch is None else args.batch,
+                              sequence=sample_first.sequence if args.sequence is None else args.sequence,
+                              past=sample_first.past if args.past is None else args.past)
+    batch, sequence, past = selected[0].batch, selected[0].sequence, selected[0].past
+    hw = apply_tier1_options(args, load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir))
+    if not args.predict and hw.measured_effective.calibration_version:
+        raise ValueError("Tier 1 calibration requires --predict for routing-stats")
+    summary = dataset.summary()
+    from perf_agent.adapters.minicpm5_graph import build_minicpm5_graph
+
+    graph = build_minicpm5_graph(
+        hw, batch=batch, sequence=sequence, past=past,
+        routing_histograms=tuple(row.histogram for row in selected),
+        routing_dataset_id=selected[0].dataset_id, routing_dataset_sha256=summary["dataset_sha256"],
+        routing_source=selected[0].source, routing_split=selected[0].split,
+    )
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(args.out_dir / "routing_summary.json", summary)
+    _write_json(args.out_dir / "workload_ir.json", graph)
+    result: dict[str, object] = {"routing_summary": summary, "workload_id": graph.workload_id,
+                                 "routing_dataset_sha256": summary["dataset_sha256"],
+                                 "coverage_tag": "extrapolated"}
+    if args.predict:
+        from perf_agent.engine.legality import auto_retile_mapping
+        from perf_agent.orchestrator.runner import run_perf_analysis
+
+        mapping = MappingIR(mapping_id="routing_capture", solver_mode=SolverMode.PHYSICS_STRICT,
+                            optimality_level=OptimalityLevel.SINGLE_POLICY, enable_auto_retile=True,
+                            operator_mappings=tuple(OperatorMapping(op_id=op.op_id, assigned_engine=op.engine_hint)
+                                                   for op in graph.operators))
+        mapping, _ = auto_retile_mapping(graph, hw, mapping)
+        overrides = {"w4a16_g128_block_quant_restriction": False, "trans_l1_bw_bytes": 64,
+                     "rvv_fallback_cycles": "parametric_excluded"}
+        replay = ["perf-agent", "routing-stats", "--predict", "--input", str(args.input),
+                  "--sample-id", sample_id, "--split", split, "--out-dir", str(args.out_dir)]
+        for key in ("hw_cfg_dir", "calibration_store", "calibration_version", "cache_state", "sw_revision"):
+            if getattr(args, key) is not None:
+                replay.extend(["--" + key.replace("_", "-"), str(getattr(args, key))])
+        prediction = run_perf_analysis(workload=graph, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
+                                       output_dir=args.out_dir / "prediction", assumption_overrides=overrides,
+                                       replay_command=shlex.join(replay))
+        result["prediction_assumption_overrides"] = overrides
+        result["prediction_calibration_version"] = hw.measured_effective.calibration_version
+        result["prediction_sample_id"] = sample_id
+        result["prediction_split"] = split
+        result["prediction_verdict"] = prediction.result.result_verdict.value
+        result["prediction_run_dir"] = str(prediction.bundle.run_dir) if prediction.bundle else None
+    _write_json(args.out_dir / "routing_result.json", result)
+    print(canonical_json(result), end="")
+    return 0

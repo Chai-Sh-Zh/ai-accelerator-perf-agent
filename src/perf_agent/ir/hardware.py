@@ -160,6 +160,10 @@ class MeasuredEffectiveTrack:
     ddr_n_outstanding: int | None = None
     tae_vae_online_fifo_eff_bw: float | None = None
     source_trace_id: str | None = None
+    ddr_latency_cycles: float | None = None
+    tae_startup_cycles: float | None = None
+    dve_startup_cycles: float | None = None
+    vae_startup_cycles: float | None = None
 
 
 @dataclass(frozen=True)
@@ -215,6 +219,32 @@ class HardwarePerformanceIR:
         if self.measured_effective.ddr_n_outstanding is not None:
             return self.measured_effective.ddr_n_outstanding
         return self.tier_b_assumptions.ddr_n_outstanding_default
+
+    @property
+    def active_ddr_latency_cycles(self) -> float:
+        measured = self.measured_effective.ddr_latency_cycles
+        return measured if measured is not None else float(self.configured_spec.ddr_latency_cycles)
+
+    @property
+    def active_online_fifo_bw(self) -> float:
+        measured = self.measured_effective.tae_vae_online_fifo_eff_bw
+        return measured if measured is not None else float(self.configured_spec.online_fifo.link_bw_bytes_per_cycle)
+
+    @property
+    def active_tae_startup_cycles(self) -> float:
+        measured = self.measured_effective.tae_startup_cycles
+        return measured if measured is not None else float(self.tier_b_assumptions.tae_op_startup_cycles)
+
+    @property
+    def active_dve_startup_cycles(self) -> float:
+        measured = self.measured_effective.dve_startup_cycles
+        # Preserve the original shared MAC startup assumption until DVE is measured separately.
+        return measured if measured is not None else float(self.tier_b_assumptions.tae_op_startup_cycles)
+
+    @property
+    def active_vae_startup_cycles(self) -> float:
+        measured = self.measured_effective.vae_startup_cycles
+        return measured if measured is not None else 0.0
 
     def canonical_identity_payload(self) -> dict[str, object]:
         """Path-invariant canonical hardware identity covering all effective parameters for caching & run_id."""

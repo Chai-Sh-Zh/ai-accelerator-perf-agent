@@ -1,0 +1,257 @@
+"""Local HF/Safetensors and ONNX inventories with explicit lowering to supported IRs."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from perf_agent.ir.base import (
+    EngineType,
+    ExecutionPhase,
+    QuantFormat,
+    ResidencyState,
+    sha256_bytes,
+    sha256_obj,
+)
+from perf_agent.ir.workload import OperatorNode, TensorEdge, WorkloadIR
+
+_DTYPE_BITS = {
+    "BOOL": 8, "U8": 8, "I8": 8, "F8_E4M3": 8, "F8_E5M2": 8,
+    "F16": 16, "BF16": 16, "I16": 16, "U16": 16,
+    "F32": 32, "I32": 32, "U32": 32, "F64": 64, "I64": 64, "U64": 64,
+}
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError("Duplicate JSON field in model metadata")
+    return obj
+
+
+def _parse_object(data: bytes) -> dict[str, Any]:
+    payload = json.loads(data, object_pairs_hook=_unique_fields)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a model metadata JSON object")
+    return payload
+
+
+def _safetensors(path: Path) -> tuple[str, dict[str, Any]]:
+    """Read only the header and verify the declared tensor spans against file length."""
+    with path.open("rb") as stream:
+        prefix = stream.read(8)
+        size = int.from_bytes(prefix, "little")
+        data_size = path.stat().st_size - 8 - size
+        if len(prefix) != 8 or data_size < 0 or not 0 < size <= 100_000_000:
+            raise ValueError(f"Invalid Safetensors header length for {path.name}")
+        header = stream.read(size)
+    tensors, ranges = {}, []
+    for name, info in _parse_object(header).items():
+        if name == "__metadata__":
+            continue
+        if not name or not isinstance(info, dict):
+            raise ValueError("Malformed tensor metadata")
+        dtype, shape, span = (info.get(key) for key in ("dtype", "shape", "data_offsets"))
+        if not isinstance(dtype, str) or dtype not in _DTYPE_BITS:
+            raise ValueError(f"Unsupported Safetensors dtype for {name}")
+        if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+            raise ValueError(f"Invalid shape for {name}")
+        if not isinstance(span, list) or len(span) != 2 or any(type(x) is not int for x in span):
+            raise ValueError(f"Invalid data offsets for {name}")
+        count = math.prod(shape)
+        if (span[1] - span[0]) * 8 != count * _DTYPE_BITS[dtype]:
+            raise ValueError(f"Shape and byte span disagree for {name}")
+        ranges.append(tuple(span))
+        tensors[name] = dict(dtype=dtype, shape=shape, elements=count, shard=path.name, data_offsets=span)
+    cursor = 0
+    for start, end in sorted(ranges):
+        if start != cursor:
+            raise ValueError(f"Gap or overlap in Safetensors data for {path.name}")
+        cursor = end
+    if cursor != data_size:
+        raise ValueError(f"Safetensors payload size mismatch for {path.name}")
+    return sha256_bytes(header), tensors
+
+
+def _cross_check(snapshot: Path, script: Path, inventory: dict[str, Any]) -> dict[str, Any]:
+    """Call the user-supplied trusted hf_inspect.py in its offline mode."""
+    with tempfile.TemporaryDirectory() as temp:
+        output = Path(temp) / "inspection.json"
+        try:
+            subprocess.run([sys.executable, "-I", str(script.resolve()), "--local-dir", str(snapshot.resolve()),
+                            "--out", str(output)], stdout=subprocess.DEVNULL, check=True, timeout=120)
+        except subprocess.SubprocessError as exc:
+            raise ValueError("hf_inspect.py failed for this snapshot") from exc
+        summary = _parse_object(output.read_bytes())
+    if (summary.get("config") != inventory["config"] or summary.get("total_params") != inventory["elements"]
+            or summary.get("dtype_params") != inventory["dtype_elements"]):
+        raise ValueError("hf_inspect.py disagrees with config or Safetensors inventory")
+    return dict(script_sha256=sha256_bytes(script.read_bytes()), layer_groups=summary.get("layer_groups"),
+                flags=summary.get("flags"))
+
+
+def inspect_hf_snapshot(snapshot: Path, *, hf_inspect: Path | None = None,
+                        expected_config_hash: str | None = None,
+                        expected_metadata_hash: str | None = None) -> dict[str, Any]:
+    """Read a local HF snapshot. Metadata hashes exclude weight payloads."""
+    raw = (snapshot / "config.json").read_bytes()
+    config_hash = sha256_bytes(raw)
+    if expected_config_hash is not None and config_hash != expected_config_hash:
+        raise ValueError("HF config_hash mismatch")
+    config = _parse_object(raw)
+    index = snapshot / "model.safetensors.index.json"
+    weight_map = None
+    if index.is_file():
+        weight_map = _parse_object(index.read_bytes()).get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("Missing or empty weight_map")
+        for shard in weight_map.values():
+            if (not isinstance(shard, str) or Path(shard).name != shard or not shard.endswith(".safetensors")):
+                raise ValueError("Expected local .safetensors shard filenames")
+        shards = sorted(set(weight_map.values()))
+    else:
+        shards = sorted(path.name for path in snapshot.glob("*.safetensors"))
+    weights: dict[str, Any] = {}
+    headers: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for shard in shards:
+        headers[shard], tensors = _safetensors(snapshot / shard)
+        if tensors.keys() & weights.keys():
+            raise ValueError("Tensor names must be unique across shards")
+        weights.update(tensors)
+        for info in tensors.values():
+            dtype = info["dtype"]
+            counts[dtype] = counts.get(dtype, 0) + info["elements"]
+    if not weights:
+        raise ValueError("No Safetensors weights found")
+    if weight_map is not None and {name: info["shard"] for name, info in weights.items()} != weight_map:
+        raise ValueError("Index weight_map differs from actual tensor shards")
+    metadata_hash = sha256_obj(headers)
+    if expected_metadata_hash is not None and metadata_hash != expected_metadata_hash:
+        raise ValueError("HF metadata_hash mismatch")
+    inventory = dict(format="hf", config=config, config_hash=config_hash, weights=weights,
+                     header_sha256=headers, metadata_hash=metadata_hash, elements=sum(counts.values()),
+                     dtype_elements=counts)
+    if hf_inspect is not None:
+        inventory["hf_inspect"] = _cross_check(snapshot, hf_inspect, inventory)
+    return inventory
+
+
+def inspect_onnx(path: Path, *, expected_config_hash: str | None = None) -> dict[str, Any]:
+    """Validate a self-contained ONNX DAG and retain symbolic dimensions and graph connectivity."""
+    try:
+        import onnx
+    except ImportError as exc:
+        raise ValueError("ONNX import requires the optional onnx dependency") from exc
+    data = path.read_bytes()
+    digest = sha256_bytes(data)
+    if expected_config_hash is not None and digest != expected_config_hash:
+        raise ValueError("ONNX config_hash mismatch")
+    try:
+        model = onnx.load_model_from_string(data)
+        graph = model.graph
+        if model.functions or graph.sparse_initializer or any(
+            attr.type in {onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS}
+            for node in graph.node for attr in node.attribute
+        ):
+            raise ValueError("Nested graphs, functions and sparse initializers are unsupported")
+        if any(w.data_location == onnx.TensorProto.EXTERNAL for w in graph.initializer):
+            raise ValueError("Import a self-contained ONNX file without external weights")
+        onnx.checker.check_model(model)
+        graph = onnx.shape_inference.infer_shapes(model, strict_mode=True, check_type=True).graph
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"ONNX validation failed ({exc})") from exc
+    weights = {w.name: dict(dtype=onnx.TensorProto.DataType.Name(w.data_type), shape=list(w.dims),
+                            elements=math.prod(w.dims), sha256=sha256_bytes(w.SerializeToString(deterministic=True)))
+               for w in graph.initializer}
+    tensors = {}
+    for value in (*graph.input, *graph.value_info, *graph.output):
+        if not value.type.HasField("tensor_type"):
+            raise ValueError(f"Unsupported non-tensor input or output {value.name}")
+        tensor = value.type.tensor_type
+        dims = [d.dim_value if d.HasField("dim_value") else d.dim_param or None for d in tensor.shape.dim]
+        tensors[value.name] = dict(dtype=onnx.TensorProto.DataType.Name(tensor.elem_type),
+                                   shape=dims if tensor.HasField("shape") else None)
+    nodes = [dict(node_id=f"onnx_{idx}", name=n.name, domain=n.domain, op_type=n.op_type,
+                  inputs=list(n.input), outputs=list(n.output),
+                  attributes_sha256=sha256_obj({attr.name: sha256_bytes(attr.SerializeToString(deterministic=True))
+                                                for attr in n.attribute}))
+             for idx, n in enumerate(graph.node)]
+    return dict(format="onnx", config_hash=digest, graph_name=graph.name, nodes=nodes, tensors=tensors,
+                inputs=[t.name for t in graph.input], outputs=[t.name for t in graph.output],
+                weights=weights, elements=sum(w["elements"] for w in weights.values()),
+                opsets={item.domain: item.version for item in model.opset_import})
+
+
+def _linear(op_id: str, m: int, k: int, n: int) -> OperatorNode:
+    if any(type(x) is not int or x <= 0 for x in (m, k, n)):
+        raise ValueError("Expected positive static M, K, N")
+    return OperatorNode(op_id=op_id, op_type="linear", engine_hint=EngineType.TAE,
+                        quant_format=QuantFormat.W16A16, m_tokens=m, k_dim=k, n_dim=n, param_count=k * n)
+
+
+def hf_linear_workload(inventory: dict[str, Any], weight: str, tokens: int) -> WorkloadIR:
+    """Lower one explicitly selected [out, in] linear weight for an A16 prefill diagnostic."""
+    w = inventory["weights"].get(weight)
+    if (inventory["format"] != "hf" or not w or len(w["shape"]) != 2 or w["dtype"] not in {"F16", "BF16"}):
+        raise ValueError("Expected one named 2D F16/BF16 linear weight from an HF inventory")
+    n, k = w["shape"]
+    op = _linear("hf_linear", tokens, k, n)
+    return WorkloadIR(workload_id="hf_linear", source_id=f"hf:{inventory['metadata_hash']}:{weight}",
+                      config_hash=inventory["config_hash"], execution_phase=ExecutionPhase.PREFILL,
+                      batch_size=1, seq_len=tokens, kv_len=0, chunk_size=None, expected_total_params=w["elements"],
+                      operators=(op,), notes="Single selected projection with A16 input, excluding bias")
+
+
+def onnx_linear_workload(inventory: dict[str, Any]) -> WorkloadIR:
+    """Lower static 2D/3D W16A16 MatMul graphs. Reject unsupported semantics as a whole."""
+    if inventory["format"] != "onnx" or not inventory["nodes"]:
+        raise ValueError("Expected a nonempty ONNX DAG")
+    tensors, weights = inventory["tensors"], inventory["weights"]
+    operators, edges = [], []
+    producers: dict[str, str] = {}
+    used = set()
+    prefix = None
+    for node in inventory["nodes"]:
+        if node["domain"] or node["op_type"] != "MatMul" or len(node["inputs"]) != 2 or len(node["outputs"]) != 1:
+            raise ValueError("Only standard ONNX MatMul nodes can be lowered")
+        x, w = node["inputs"]
+        out = node["outputs"][0]
+        if (w not in weights or w in used or w in inventory["inputs"] or x in weights
+                or x not in tensors or out not in tensors):
+            raise ValueError("Expected static unique initializer and inferred activations for every MatMul")
+        used.add(w)
+        shape, weight_shape = tensors[x]["shape"], weights[w]["shape"]
+        if (not shape or len(shape) not in (2, 3) or len(weight_shape) != 2
+                or any(type(d) is not int or d <= 0 for d in shape + weight_shape)):
+            raise ValueError("Only static [M,K] or [B,M,K] activations with [K,N] weights are supported")
+        k, n = weight_shape
+        dims = (1, shape[0]) if len(shape) == 2 else tuple(shape[:-1])
+        if (shape[-1] != k or tensors[out]["shape"] != [*shape[:-1], n]
+                or (prefix is not None and prefix != dims)):
+            raise ValueError("Inconsistent MatMul dimensions")
+        prefix = dims
+        dtypes = {tensors[x]["dtype"], tensors[out]["dtype"], weights[w]["dtype"]}
+        if len(dtypes) != 1 or not dtypes <= {"FLOAT16", "BFLOAT16"}:
+            raise ValueError("Only W16A16 MatMul is supported")
+        m = math.prod(dims)
+        op = _linear(node["node_id"], m, k, n)
+        operators.append(op)
+        if x in producers:
+            edges.append(TensorEdge(f"e{len(edges)}", producers[x], op.op_id, x, m * k * 2,
+                                    ResidencyState.MATERIALIZED_DDR))
+        producers[out] = op.op_id
+    if used != weights.keys() or prefix is None or not set(inventory["outputs"]) <= producers.keys():
+        raise ValueError("Cannot lower a graph with unaccounted weights or outputs")
+    return WorkloadIR(workload_id="onnx_matmul", source_id=f"onnx:{inventory['config_hash']}",
+                      config_hash=inventory["config_hash"], execution_phase=ExecutionPhase.PREFILL,
+                      batch_size=prefix[0], seq_len=prefix[1], kv_len=0, chunk_size=None,
+                      expected_total_params=inventory["elements"], operators=tuple(operators), edges=tuple(edges),
+                      notes="Static MatMul DAG with DDR-materialized intermediate edges")

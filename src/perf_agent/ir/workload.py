@@ -70,6 +70,24 @@ class MoESpec:
     m_align_slice: int = 16
     skew_alpha: float = 1.0
     capacity_factor: float | None = None  # None = infinity
+    # Optional capture for MoE layers 1..27. Index 0 contains layer 1.
+    layer_histograms: tuple[tuple[int, ...], ...] = ()
+    routing_dataset_id: str | None = None
+    routing_dataset_sha256: str | None = None
+    routing_source: str | None = None
+    routing_split: str | None = None
+
+    def execution_histogram(self, op_id: str) -> tuple[int, ...]:
+        """Select captured routing for a layer or the representative histogram."""
+        prefix = op_id.split(".", 1)[0]
+        if self.layer_histograms and prefix.startswith("layer_"):
+            try:
+                layer = int(prefix.split("_", 1)[1])
+            except ValueError:
+                layer = 0
+            if 1 <= layer <= len(self.layer_histograms):
+                return self.layer_histograms[layer - 1]
+        return self.expert_tokens_exec
 
 
 @dataclass(frozen=True)

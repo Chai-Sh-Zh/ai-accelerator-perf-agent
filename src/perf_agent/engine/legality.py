@@ -149,15 +149,65 @@ def minicpm5_graph_errors(workload: WorkloadIR, hw: HardwarePerformanceIR,
         return []
     from perf_agent.adapters.minicpm5_graph import build_minicpm5_graph
 
-    expected = build_minicpm5_graph(
-        hw, batch=workload.batch_size, sequence=workload.seq_len, past=workload.kv_len,
-        alpha=workload.moe_spec.skew_alpha if workload.moe_spec else 1.0,
-        fusion_mask_7bit=mask)
+    try:
+        expected = build_minicpm5_graph(
+            hw, batch=workload.batch_size, sequence=workload.seq_len, past=workload.kv_len,
+            alpha=workload.moe_spec.skew_alpha if workload.moe_spec else 1.0,
+            fusion_mask_7bit=mask,
+            routing_histograms=workload.moe_spec.layer_histograms or None if workload.moe_spec else None,
+            routing_dataset_id=workload.moe_spec.routing_dataset_id if workload.moe_spec else None,
+            routing_dataset_sha256=workload.moe_spec.routing_dataset_sha256 if workload.moe_spec else None,
+            routing_source=workload.moe_spec.routing_source if workload.moe_spec else None,
+            routing_split=workload.moe_spec.routing_split if workload.moe_spec else None)
+    except (TypeError, ValueError) as exc:
+        return [f"Captured routing violates the MiniCPM5 graph contract: {exc}"]
     errors = []
-    for field in ("source_id", "config_hash", "expected_total_params", "operators", "edges"):
+    for field in ("source_id", "config_hash", "expected_total_params", "operators", "edges", "moe_spec"):
         if getattr(workload, field) != getattr(expected, field):
             errors.append(f"Frozen MiniCPM5 {field} differs from the topology contract")
     return errors
+
+
+def graph_ddr_footprint_bytes(workload: WorkloadIR) -> float:
+    """Peak graph footprint including KV, static weights, scratch and live spills."""
+    # A graph's operators reuse the same static weight library and
+    # materialize intermediate tensors according to their lifetimes.
+    # Summing each operator's hypothetical DDR scratch allocation
+    # counts both repeatedly loaded weights and nonconcurrent buffers.
+    static_weights = sum(
+        math.ceil(op.effective_param_count * op.quant_format.weight_bytes_per_param)
+        for op in workload.operators
+    )
+    peak_operator_scratch = max(
+        (math.ceil(op.m_tokens * op.k_dim * op.act_bytes_per_elem)
+         + math.ceil(op.m_tokens * op.n_dim * op.out_bytes_per_elem)
+         for op in workload.operators),
+        default=0,
+    )
+    # Retain every materialized allocation until its last consumer.
+    order = {op.op_id: index for index, op in enumerate(workload.operators)}
+    allocations = {}
+    for edge in workload.edges:
+        if edge.residency_state == ResidencyState.MATERIALIZED_DDR:
+            # Subgraph analyses may retain edges from external producers
+            # and consumers. Treat their allocation as live at the
+            # corresponding subgraph boundary.
+            source_index = order.get(edge.src_op, 0)
+            destination_index = order.get(edge.dst_op, len(order))
+            start, end, size = allocations.get(
+                edge.tensor_id, (source_index, destination_index, 0))
+            allocations[edge.tensor_id] = (
+                min(start, source_index), max(end, destination_index),
+                max(size, edge.logical_bytes))
+    events = {}
+    for start, end, size in allocations.values():
+        events[start] = events.get(start, 0) + size
+        events[end + 1] = events.get(end + 1, 0) - size
+    live_bytes = peak_materialized = 0
+    for index in sorted(events):
+        live_bytes += events[index]
+        peak_materialized = max(peak_materialized, live_bytes)
+    return workload.extra_ddr_footprint_bytes + static_weights + peak_operator_scratch + peak_materialized
 
 
 class LegalityChecker:
@@ -688,45 +738,7 @@ class LegalityChecker:
                 )
 
         if workload.edges:
-            # A graph's operators reuse the same static weight library and
-            # materialize intermediate tensors according to their lifetimes.
-            # Summing each operator's hypothetical DDR scratch allocation
-            # counts both repeatedly loaded weights and nonconcurrent buffers.
-            static_weights = sum(
-                math.ceil(op.effective_param_count * op.quant_format.weight_bytes_per_param)
-                for op in workload.operators
-            )
-            peak_operator_scratch = max(
-                (math.ceil(op.m_tokens * op.k_dim * op.act_bytes_per_elem)
-                 + math.ceil(op.m_tokens * op.n_dim * op.out_bytes_per_elem)
-                 for op in workload.operators),
-                default=0,
-            )
-            # Retain every materialized allocation until its last consumer.
-            order = {op.op_id: index for index, op in enumerate(workload.operators)}
-            allocations = {}
-            for edge in workload.edges:
-                if edge.residency_state == ResidencyState.MATERIALIZED_DDR:
-                    # Subgraph analyses may retain edges from external producers
-                    # and consumers. Treat their allocation as live at the
-                    # corresponding subgraph boundary.
-                    source_index = order.get(edge.src_op, 0)
-                    destination_index = order.get(edge.dst_op, len(order))
-                    start, end, size = allocations.get(
-                        edge.tensor_id, (source_index, destination_index, 0))
-                    allocations[edge.tensor_id] = (
-                        min(start, source_index), max(end, destination_index),
-                        max(size, edge.logical_bytes))
-            events = {}
-            for start, end, size in allocations.values():
-                events[start] = events.get(start, 0) + size
-                events[end + 1] = events.get(end + 1, 0) - size
-            live_bytes = peak_materialized = 0
-            for index in sorted(events):
-                live_bytes += events[index]
-                peak_materialized = max(peak_materialized, live_bytes)
-            total_ddr_bytes = (workload.extra_ddr_footprint_bytes + static_weights
-                               + peak_operator_scratch + peak_materialized)
+            total_ddr_bytes = graph_ddr_footprint_bytes(workload)
 
         # 20. Global DDR capacity OOM check (64 GB)
         if total_ddr_bytes > cfg.ddr_capacity_bytes:

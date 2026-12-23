@@ -1,9 +1,10 @@
-"""Deterministic CLI entry point for Phase 1A performance modeling."""
+"""Deterministic CLI for accelerator analysis, simulation and calibration."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from perf_agent.adapters.hw_cfg_adapter import (
     run_hw_cfg_baseline_check,
     verify_snapshot_matches_live_repo,
 )
+from perf_agent.calibration.cli import add_calibration_parser, add_tier1_options, apply_tier1_options
 from perf_agent.engine.legality import auto_retile_mapping
 from perf_agent.ir.base import (
     OptimalityLevel,
@@ -49,7 +51,7 @@ def _parse_overrides(raw_items: list[str]) -> dict[str, object]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="perf-agent",
-        description="Deterministic AI accelerator performance modeling CLI (Phase 1A)",
+        description="Deterministic NPU-A1 performance analysis, simulation and calibration",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     minicpm = sub.add_parser("minicpm5", help="Export the M1b prediction series, evidence and lower bounds")
@@ -84,16 +86,47 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--override", action="append", default=[], help="Scenario override key=value (repeatable)")
     run_p.add_argument("--store-root", type=Path, default=None, help="SQLite/content store root directory")
     run_p.add_argument("--out-dir", type=Path, default=None, help="Explicit output directory for delivery bundle")
+    add_tier1_options(run_p)
 
     ver_p = sub.add_parser("verify-hw-cfg", help="Verify hw_cfg header parsing, snapshot parity, and 51-test check.sh")
     ver_p.add_argument("--hw-cfg-dir", type=Path, required=True, help="Path to read-only hw_cfg repository")
     ver_p.add_argument("--run-check-sh", action="store_true", help="Execute read-only tools/check.sh (51 tests)")
+    from perf_agent.compiler_cli import register_parser as register_compiler_parser
+    from perf_agent.routing_scenario_cli import register_parser as register_routing_scenario_parser
+    from perf_agent.serving_cli import register_parser as register_serving_parser
+    from perf_agent.sweep_cli import register_parser as register_sweep_parser
+
+    register_compiler_parser(sub)
+    register_serving_parser(sub)
+    register_routing_scenario_parser(sub)
+    add_calibration_parser(sub)
+    register_sweep_parser(sub)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "import-descriptors":
+        from perf_agent.compiler_cli import run
+
+        return run(args)
+    if args.command in {"serve", "ingest-model"}:
+        from perf_agent.serving_cli import run
+
+        return run(args)
+    if args.command == "routing-scenarios":
+        from perf_agent.routing_scenario_cli import run
+
+        return run(args)
+    if args.command in {"calibrate", "routing-stats"}:
+        from perf_agent.calibration.cli import run
+
+        return run(args)
+    if args.command == "sweep":
+        from perf_agent.sweep_cli import run
+
+        return run(args)
     if args.command == "minicpm5":
         from perf_agent.orchestrator.minicpm5 import deliver_minicpm5
 
@@ -133,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     # args.command == "run"
     quant = QuantFormat(args.quant)
     hw_ir = load_hardware_performance_ir(profile_id=args.profile, hw_cfg_dir=args.hw_cfg_dir)
+    hw_ir = apply_tier1_options(args, hw_ir)
 
     if args.workload == "q_gate_proj":
         wl = make_q_gate_proj_workload(
@@ -187,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         if tok.startswith("--out-dir=") or tok.startswith("--store-root="):
             continue
         norm_tokens.append(tok)
-    replay_cmd = "perf-agent " + " ".join(norm_tokens)
+    replay_cmd = shlex.join(["perf-agent", *norm_tokens])
 
     out = run_perf_analysis(
         workload=wl,

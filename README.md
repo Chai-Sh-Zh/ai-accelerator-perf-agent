@@ -2,6 +2,36 @@
 
 Deterministic-first, physics-anchored performance modeling and calibration system for **`NPU-A1-Typical-4Slice`** (`0x0001'0001` @ `1.0 GHz`) and **`MiniCPM5-15B-A2.5B`** (W4A16).
 
+## Implemented milestones
+
+The repository began with the deterministic Level 1 core and the MiniCPM5
+analytical vertical slice. M2 scan/DES and M3 calibration, serving, model
+ingestion, route capture, and bounded compiler-descriptor ingestion have since
+been added in the current workspace. The evidence, finite scope, and external
+hardware acceptance gaps are recorded in
+[docs/implementation-status.md](docs/implementation-status.md).
+
+- Run the fixed 56-point Level 1 sweep with perf-agent sweep. Read
+  [docs/m2_sweep.md](docs/m2_sweep.md) for grid semantics and timing.
+- Normalize and review independent traces with perf-agent calibrate, or inspect
+  explicitly synthetic / inference routing through routing-stats. Routing CLI
+  boundaries are documented in [docs/routing.md](docs/routing.md).
+- Explore deterministic Zipf/Dirichlet or balanced MoE shape scenarios with
+  perf-agent routing-scenarios. This command reports capacity, drop/reroute,
+  packed-versus-padded, and four-Slice alignment assumptions. Its synthetic
+  rows are analytical evidence and are never hardware measurements. See
+  [docs/routing_scenarios.md](docs/routing_scenarios.md).
+- Run finite request arrival scenarios with perf-agent serve, and inspect
+  supported local HF/ONNX metadata with perf-agent ingest-model. See
+  [docs/M3_SERVING_MODEL_INGEST.md](docs/M3_SERVING_MODEL_INGEST.md).
+- Import the supported pinned compiler command-stream slice with
+  perf-agent import-descriptors. It returns a partial mapping plan. See
+  [docs/compiler_descriptor.md](docs/compiler_descriptor.md).
+
+Predictions remain scenario/extrapolated until independent RTL or silicon
+measurements validate the relevant workloads. Synthetic routing and Tier 0
+reference alignment do not establish hardware accuracy.
+
 ## Phase 1A Core Capabilities
 
 - **Zero Node.js / Pure Python 3.10+ Production Monolith**: Frozen-dataclass IR core + 5 formal JSON Schema Draft 2020-12 contracts (`schemas/*.schema.json`) + Jinja2 templates (`src/perf_agent/reporting/templates/*.j2`) with zero-crash stdlib fallback when Jinja2/PyYAML/jsonschema are absent.

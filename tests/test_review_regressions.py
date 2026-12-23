@@ -1158,8 +1158,12 @@ class TestReviewRegressions(unittest.TestCase):
     # External Review F5 (P2): Live hw_cfg discovery safely handles PermissionError
     # ------------------------------------------------------------------
     def test_ext_f5_discover_live_hw_cfg_handles_permission_error(self) -> None:
-        import test_e2e_cli_and_reproducibility as e2e_mod
-        import test_hw_cfg_adapter as hw_mod
+        if __package__:
+            from . import test_e2e_cli_and_reproducibility as e2e_mod
+            from . import test_hw_cfg_adapter as hw_mod
+        else:
+            import test_e2e_cli_and_reproducibility as e2e_mod
+            import test_hw_cfg_adapter as hw_mod
 
         fake_parent = Path("/tmp/fake_unreadable_parent_f5")
         with mock.patch.dict("os.environ", {"PERF_AGENT_HW_CFG_DIR": ""}, clear=False):

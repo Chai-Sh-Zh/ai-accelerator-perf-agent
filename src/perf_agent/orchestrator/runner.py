@@ -228,6 +228,10 @@ def run_perf_analysis(
                 )
 
             if plan.has_tier_c_blocker or cur_workload is None or cur_hw is None:
+                # The callback may decline or only resolve part of the checklist.
+                # Record the remaining blockers without asking a second time.
+                if fsm.state == StateName.PLANNING:
+                    fsm.transition(StateName.WAITING_FOR_INPUT, f"Remaining Tier C inputs: {list(plan.tier_c_missing)}")
                 fsm.transition(StateName.DELIVERING, "Tier C skipped/unresolved -> direct PARTIAL delivery")
                 fsm.transition(
                     StateName.TERMINATED,

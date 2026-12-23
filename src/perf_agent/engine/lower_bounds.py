@@ -108,7 +108,7 @@ def compute_littles_law_ddr_cycles(
     *,
     b_tile_ddr: float,
     bw_ddr_eff: float,
-    l_ddr: int,
+    l_ddr: float,
     b_req: int,
     n_outstanding: int,
     cold_fetch_reason: ColdFetchReason = ColdFetchReason.NONE,
