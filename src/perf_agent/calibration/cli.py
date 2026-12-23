@@ -162,6 +162,47 @@ def run(args: argparse.Namespace) -> int:
         result["prediction_split"] = split
         result["prediction_verdict"] = prediction.result.result_verdict.value
         result["prediction_run_dir"] = str(prediction.bundle.run_dir) if prediction.bundle else None
+
+        # Run the same shape with the frozen theoretical routing path. This is
+        # a software attribution pair, so the captured route source remains
+        # explicit and neither run is presented as a hardware measurement.
+        theoretical_graph = build_minicpm5_graph(
+            hw, batch=batch, sequence=sequence, past=past,
+            routing_histograms=None,
+        )
+        theoretical_mapping = MappingIR(
+            mapping_id="routing_theoretical", solver_mode=SolverMode.PHYSICS_STRICT,
+            optimality_level=OptimalityLevel.SINGLE_POLICY, enable_auto_retile=True,
+            operator_mappings=tuple(OperatorMapping(op_id=op.op_id, assigned_engine=op.engine_hint)
+                                   for op in theoretical_graph.operators),
+        )
+        theoretical_mapping, _ = auto_retile_mapping(theoretical_graph, hw, theoretical_mapping)
+        theoretical = run_perf_analysis(
+            workload=theoretical_graph, hw=hw, mapping=theoretical_mapping,
+            run_mode=RunMode.SCENARIO, output_dir=args.out_dir / "theoretical_prediction",
+            assumption_overrides=overrides,
+            replay_command=shlex.join(["perf-agent", "routing-stats", "--predict",
+                                       "--input", str(args.input), "--sample-id", sample_id,
+                                       "--split", split, "--out-dir",
+                                       str(args.out_dir / "theoretical_prediction")]),
+        )
+        captured_cycles = float(prediction.result.total_cycles)
+        theoretical_cycles = float(theoretical.result.total_cycles)
+        result["routing_source_attribution"] = {
+            "captured_source": selected[0].source,
+            "captured_dataset_id": selected[0].dataset_id,
+            "captured_dataset_sha256": summary["dataset_sha256"],
+            "captured_prediction_cycles": captured_cycles,
+            "theoretical_prediction_cycles": theoretical_cycles,
+            "captured_minus_theoretical_cycles": captured_cycles - theoretical_cycles,
+            "captured_prediction_verdict": prediction.result.result_verdict.value,
+            "theoretical_prediction_verdict": theoretical.result.result_verdict.value,
+            "evidence_type": "ANALYTICAL_DERIVATION",
+            "hardware_measurement": False,
+        }
+        result["theoretical_prediction_run_dir"] = (
+            str(theoretical.bundle.run_dir) if theoretical.bundle else None
+        )
     _write_json(args.out_dir / "routing_result.json", result)
     print(canonical_json(result), end="")
     return 0

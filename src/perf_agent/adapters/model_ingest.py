@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from perf_agent.ir.base import (
+    ColdFetchReason,
     EngineType,
     ExecutionPhase,
     QuantFormat,
@@ -210,43 +211,148 @@ def hf_linear_workload(inventory: dict[str, Any], weight: str, tokens: int) -> W
                       operators=(op,), notes="Single selected projection with A16 input, excluding bias")
 
 
-def onnx_linear_workload(inventory: dict[str, Any]) -> WorkloadIR:
-    """Lower static 2D/3D W16A16 MatMul graphs. Reject unsupported semantics as a whole."""
+def hf_mlp_workload(inventory: dict[str, Any], prefix: str, tokens: int) -> WorkloadIR:
+    """Lower an explicitly selected HF SwiGLU MLP block with DDR materialization."""
+    if inventory["format"] != "hf" or not isinstance(prefix, str) or not prefix.strip():
+        raise ValueError("Expected an HF inventory and a nonempty MLP prefix")
+    if type(tokens) is not int or tokens <= 0:
+        raise ValueError("tokens must be a positive integer")
+    base = prefix.rstrip(".")
+    weights = inventory["weights"]
+    names = {part: f"{base}.{part}_proj.weight" for part in ("gate", "up", "down")}
+    scope = {name for name in weights if name.startswith(base + ".")}
+    selected = {name for name in scope if name.endswith(".weight") or name.endswith(".bias")}
+    expected = set(names.values())
+    if selected != expected:
+        missing, extra = sorted(expected - selected), sorted(selected - expected)
+        raise ValueError(f"Selected HF MLP prefix must contain exactly gate/up/down weights; missing={missing}, extra={extra}")
+    tensors = [weights[names[part]] for part in ("gate", "up", "down")]
+    if any(t["dtype"] not in {"F16", "BF16"} or len(t["shape"]) != 2 for t in tensors):
+        raise ValueError("HF SwiGLU projections require 2D F16/BF16 weights")
+    gate, up, down = tensors
+    intermediate, hidden = gate["shape"]
+    if (up["shape"] != [intermediate, hidden] or down["shape"] != [hidden, intermediate]
+            or len({t["dtype"] for t in tensors}) != 1):
+        raise ValueError("Inconsistent gate/up/down HF MLP dimensions or dtypes")
+    config = inventory["config"]
+    configured_hidden = config.get("hidden_size", config.get("n_embd"))
+    configured_intermediate = config.get("intermediate_size")
+    if ((configured_hidden is not None and configured_hidden != hidden)
+            or (configured_intermediate is not None and configured_intermediate != intermediate)):
+        raise ValueError("Selected HF MLP dimensions disagree with config.json")
+    operators = (
+        _linear("hf_mlp_gate", tokens, hidden, intermediate),
+        _linear("hf_mlp_up", tokens, hidden, intermediate),
+        OperatorNode(op_id="hf_mlp_swiglu", op_type="swiglu", engine_hint=EngineType.VAE,
+                     quant_format=QuantFormat.W16A16, is_mac_op=False, m_tokens=tokens, k_dim=0,
+                     n_dim=intermediate, vector_elements=tokens * intermediate, param_count=0,
+                     cold_fetch_reason=ColdFetchReason.PROLOGUE_COLD_FETCH),
+        _linear("hf_mlp_down", tokens, intermediate, hidden),
+    )
+    tensor_bytes = tokens * intermediate * 2
+    edges = (
+        TensorEdge("hf_mlp_gate_to_swiglu", "hf_mlp_gate", "hf_mlp_swiglu", "gate_out", tensor_bytes,
+                   ResidencyState.MATERIALIZED_DDR),
+        TensorEdge("hf_mlp_up_to_swiglu", "hf_mlp_up", "hf_mlp_swiglu", "up_out", tensor_bytes,
+                   ResidencyState.MATERIALIZED_DDR),
+        TensorEdge("hf_mlp_swiglu_to_down", "hf_mlp_swiglu", "hf_mlp_down", "hidden_out", tensor_bytes,
+                   ResidencyState.MATERIALIZED_DDR),
+    )
+    return WorkloadIR(workload_id="hf_swiglu_mlp", source_id=f"hf:{inventory['metadata_hash']}:{base}",
+                      config_hash=inventory["config_hash"], execution_phase=ExecutionPhase.PREFILL,
+                      batch_size=1, seq_len=tokens, kv_len=0, chunk_size=None,
+                      expected_total_params=sum(t["elements"] for t in tensors),
+                      operators=operators, edges=edges,
+                      notes="Explicit HF gate/up/SwiGLU/down block with materialized BF16/F16 activations")
+
+
+def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str, int] | None = None) -> WorkloadIR:
+    """Lower a static W16A16 MatMul plus selected pointwise DAG to Workload IR."""
     if inventory["format"] != "onnx" or not inventory["nodes"]:
         raise ValueError("Expected a nonempty ONNX DAG")
     tensors, weights = inventory["tensors"], inventory["weights"]
+    dimension_bindings = dimension_bindings or {}
+
+    def concrete(shape: list[Any] | None) -> list[int] | None:
+        if shape is None:
+            return None
+        result = []
+        for dim in shape:
+            if type(dim) is int:
+                result.append(dim)
+            elif isinstance(dim, str) and dim in dimension_bindings:
+                value = dimension_bindings[dim]
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"Symbolic dimension {dim} must bind to a positive integer")
+                result.append(value)
+            else:
+                raise ValueError("Only explicitly bound static tensor dimensions can be lowered")
+        return result
+
     operators, edges = [], []
     producers: dict[str, str] = {}
     used = set()
     prefix = None
     for node in inventory["nodes"]:
-        if node["domain"] or node["op_type"] != "MatMul" or len(node["inputs"]) != 2 or len(node["outputs"]) != 1:
-            raise ValueError("Only standard ONNX MatMul nodes can be lowered")
-        x, w = node["inputs"]
+        op_type = node["op_type"]
+        inputs, outputs = node["inputs"], node["outputs"]
+        if node["domain"] or op_type not in {"MatMul", "Sigmoid", "Mul", "Add"} or len(outputs) != 1:
+            raise ValueError("Only standard ONNX MatMul, Sigmoid, Mul and Add nodes can be lowered")
         out = node["outputs"][0]
-        if (w not in weights or w in used or w in inventory["inputs"] or x in weights
-                or x not in tensors or out not in tensors):
-            raise ValueError("Expected static unique initializer and inferred activations for every MatMul")
-        used.add(w)
-        shape, weight_shape = tensors[x]["shape"], weights[w]["shape"]
-        if (not shape or len(shape) not in (2, 3) or len(weight_shape) != 2
-                or any(type(d) is not int or d <= 0 for d in shape + weight_shape)):
-            raise ValueError("Only static [M,K] or [B,M,K] activations with [K,N] weights are supported")
-        k, n = weight_shape
-        dims = (1, shape[0]) if len(shape) == 2 else tuple(shape[:-1])
-        if (shape[-1] != k or tensors[out]["shape"] != [*shape[:-1], n]
-                or (prefix is not None and prefix != dims)):
-            raise ValueError("Inconsistent MatMul dimensions")
-        prefix = dims
-        dtypes = {tensors[x]["dtype"], tensors[out]["dtype"], weights[w]["dtype"]}
-        if len(dtypes) != 1 or not dtypes <= {"FLOAT16", "BFLOAT16"}:
-            raise ValueError("Only W16A16 MatMul is supported")
-        m = math.prod(dims)
-        op = _linear(node["node_id"], m, k, n)
+        if out not in tensors:
+            raise ValueError("Missing inferred output tensor metadata")
+        out_shape = concrete(tensors[out]["shape"])
+        if not out_shape or len(out_shape) not in (2, 3):
+            raise ValueError("Only static 2D/3D activation tensors are supported")
+        if op_type == "MatMul":
+            if len(inputs) != 2:
+                raise ValueError("MatMul must have two inputs")
+            x, w = inputs
+            if (w not in weights or w in used or w in inventory["inputs"] or x in weights
+                    or x not in tensors):
+                raise ValueError("Expected static unique initializer and inferred activation for MatMul")
+            used.add(w)
+            shape, weight_shape = concrete(tensors[x]["shape"]), concrete(weights[w]["shape"])
+            if (not shape or len(shape) not in (2, 3) or len(weight_shape) != 2):
+                raise ValueError("Only static [M,K] or [B,M,K] activations with [K,N] weights are supported")
+            k, n = weight_shape
+            dims = (1, shape[0]) if len(shape) == 2 else tuple(shape[:-1])
+            if (shape[-1] != k or out_shape != [*shape[:-1], n]
+                    or (prefix is not None and prefix != dims)):
+                raise ValueError("Inconsistent MatMul dimensions")
+            prefix = dims
+            dtypes = {tensors[x]["dtype"], tensors[out]["dtype"], weights[w]["dtype"]}
+            if len(dtypes) != 1 or not dtypes <= {"FLOAT16", "BFLOAT16"}:
+                raise ValueError("Only W16A16 MatMul is supported")
+            m = math.prod(dims)
+            op = _linear(node["node_id"], m, k, n)
+        else:
+            arity = 1 if op_type == "Sigmoid" else 2
+            if len(inputs) != arity or any(name not in tensors for name in inputs):
+                raise ValueError(f"ONNX {op_type} needs {arity} inferred tensor inputs")
+            input_shapes = [concrete(tensors[name]["shape"]) for name in inputs]
+            if any(shape != out_shape for shape in input_shapes):
+                raise ValueError("Pointwise ONNX nodes require exact same-shaped inputs without broadcasting")
+            if op_type != "Sigmoid" and any(name not in producers for name in inputs):
+                raise ValueError("Binary ONNX pointwise nodes require both inputs from supported graph operators")
+            if any(tensors[name]["dtype"] != tensors[out]["dtype"] for name in inputs) or tensors[out]["dtype"] not in {"FLOAT16", "BFLOAT16"}:
+                raise ValueError("Only same-dtype W16A16 pointwise nodes are supported")
+            m = math.prod(out_shape[:-1])
+            n = out_shape[-1]
+            op = OperatorNode(op_id=node["node_id"], op_type={"Sigmoid": "sigmoid", "Mul": "mul", "Add": "add"}[op_type],
+                              engine_hint=EngineType.VAE, quant_format=QuantFormat.W16A16,
+                              is_mac_op=False, m_tokens=m, k_dim=0, n_dim=n,
+                              vector_elements=math.prod(out_shape), param_count=0)
+            dims = (1, m)
+            if prefix is not None and prefix != dims:
+                raise ValueError("Inconsistent pointwise batch and token dimensions")
+            prefix = dims
         operators.append(op)
-        if x in producers:
-            edges.append(TensorEdge(f"e{len(edges)}", producers[x], op.op_id, x, m * k * 2,
-                                    ResidencyState.MATERIALIZED_DDR))
+        for name in inputs:
+            if name in producers:
+                size = math.prod(concrete(tensors[name]["shape"])) * 2
+                edges.append(TensorEdge(f"e{len(edges)}", producers[name], op.op_id, name, size,
+                                        ResidencyState.MATERIALIZED_DDR))
         producers[out] = op.op_id
     if used != weights.keys() or prefix is None or not set(inventory["outputs"]) <= producers.keys():
         raise ValueError("Cannot lower a graph with unaccounted weights or outputs")
@@ -254,4 +360,4 @@ def onnx_linear_workload(inventory: dict[str, Any]) -> WorkloadIR:
                       config_hash=inventory["config_hash"], execution_phase=ExecutionPhase.PREFILL,
                       batch_size=prefix[0], seq_len=prefix[1], kv_len=0, chunk_size=None,
                       expected_total_params=inventory["elements"], operators=tuple(operators), edges=tuple(edges),
-                      notes="Static MatMul DAG with DDR-materialized intermediate edges")
+                      notes="Static MatMul and pointwise DAG with DDR-materialized intermediate edges")

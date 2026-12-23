@@ -62,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     minicpm.add_argument("--alpha", type=float, default=1.0)
     minicpm.add_argument("--chunk-size", type=int, default=None)
     minicpm.add_argument("--override", action="append", default=[])
+    minicpm.add_argument("--slice", help="Run one named MiniCPM5 graph prediction case")
 
     run_p = sub.add_parser("run", help="Run deterministic performance analysis and export IR + reports")
     run_p.add_argument(
@@ -134,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
                                   include_linear_diagnostics=args.linear_diagnostics,
                                   run_mode=RunMode(args.mode), alpha=args.alpha,
                                   chunk_size=args.chunk_size,
-                                  assumption_overrides=_parse_overrides(args.override))
+                                  assumption_overrides=_parse_overrides(args.override),
+                                  slice_name=args.slice)
         print(json.dumps({"verdict": result["result_verdict"], "out_dir": str(args.out_dir)}))
         return 0 if result["result_verdict"] in {"COMPLETE", "PARTIAL"} else 1
 

@@ -20,7 +20,9 @@ from perf_agent.orchestrator.runner import run_perf_analysis
 def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
                      include_linear_diagnostics: bool = False, run_mode: RunMode = RunMode.SCENARIO,
                      alpha: float = 1.0, chunk_size: int | None = None,
-                     assumption_overrides: dict[str, object] | None = None) -> dict[str, object]:
+                     assumption_overrides: dict[str, object] | None = None,
+                     slice_name: str | None = None,
+                     replay_command_override: str | None = None) -> dict[str, object]:
     t = load_minicpm5_topology()
     hw = load_hardware_performance_ir()
     scenario_overrides = {"w4a16_g128_block_quant_restriction": False,
@@ -44,6 +46,24 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         elif (isinstance(value, bool) or not isinstance(value, (int, float))
               or not math.isfinite(value) or value <= 0):
             raise ValueError(f'{key} must be finite and strictly positive')
+    if slice_name is not None:
+        if reference_dir is not None or include_linear_diagnostics:
+            raise ValueError("--slice cannot be combined with --reference-dir or --linear-diagnostics")
+        replay_args = ["perf-agent", "minicpm5", "--out-dir", "minicpm5-replay",
+                       "--mode", run_mode.value, "--alpha", str(alpha), "--slice", slice_name]
+        if chunk_size is not None:
+            replay_args.extend(["--chunk-size", str(chunk_size)])
+        for key, value in sorted((assumption_overrides or {}).items()):
+            replay_args.extend(["--override", f"{key}={value}"])
+        reports = deliver_graph_predictions(
+            output_dir, hw=hw, run_mode=run_mode, alpha=alpha, chunk_size=chunk_size,
+            replay_command=replay_command_override or shlex.join(replay_args),
+            overrides=scenario_overrides if run_mode == RunMode.SCENARIO else {},
+            slice_name=slice_name,
+        )
+        report = reports[0]
+        return {"result_verdict": report["result_verdict"], "prediction_runs": reports,
+                "slice": slice_name}
     result = {
         "result_verdict": "PARTIAL", "run_mode": run_mode.value,
         "watermark": "SCENARIO_ASSUMED" if run_mode == RunMode.SCENARIO else None, "coverage_tag": "extrapolated",
@@ -73,7 +93,7 @@ def deliver_minicpm5(output_dir: Path, *, reference_dir: Path | None = None,
         replay_args.extend(["--override", f"{key}={value}"])
     prediction_runs = deliver_graph_predictions(output_dir / "predictions", hw=hw, run_mode=run_mode,
                                                alpha=alpha, chunk_size=chunk_size,
-                                               replay_command=shlex.join([a for a in replay_args if a not in {"--reference-dir", "$M1B_REFERENCE_DIR"}]),
+                                               replay_command=shlex.join([a for a in replay_args if a not in {"--reference-dir", "$M1B_REFERENCE_DIR", "--linear-diagnostics"}]),
                                                overrides=scenario_overrides if run_mode == RunMode.SCENARIO else {})
     result["prediction_runs"] = [{key: value for key, value in report.items()
                                   if key not in {"formal_artifacts", "artifact_hashes"}}
@@ -204,7 +224,8 @@ def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
                               run_mode: RunMode = RunMode.SCENARIO, alpha: float = 1.0,
                               chunk_size: int | None = None,
                               replay_command: str = "perf-agent minicpm5 --out-dir minicpm5-replay",
-                              overrides: dict[str, object] | None = None) -> list[dict[str, object]]:
+                              overrides: dict[str, object] | None = None,
+                              slice_name: str | None = None) -> list[dict[str, object]]:
     """Deliver typed full-graph runs through the normal state machine and store."""
     reports = []
     cases = [("prefill_unfused", 1, 4096, 0, alpha, (False,) * 7),
@@ -217,6 +238,10 @@ def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
     cases.extend(("decode_fused_first" if step == 1 else f"decode_fused_step_{step:03d}", 1, 1, 4095 + step, alpha, (True,) * 7)
                  for step in range(1, 129))
     cases.extend((f"batch16_fused_alpha_{a:g}", 16, 1, 4096, a, (True,) * 7) for a in (1.0, 2.0, 3.5))
+    if slice_name is not None:
+        cases = [case for case in cases if case[0] == slice_name]
+        if not cases:
+            raise ValueError(f"Unknown MiniCPM5 slice {slice_name!r}")
     for name, batch, sequence, past, case_alpha, fusion_mask in cases:
         workload = build_minicpm5_graph(hw, batch=batch, sequence=sequence, past=past, alpha=case_alpha,
                                         chunk_size=chunk_size if past == 0 else None,
@@ -229,11 +254,20 @@ def deliver_graph_predictions(output_dir: Path, *, hw: HardwarePerformanceIR,
         mapping = MappingIR(mapping_id=f"minicpm5_{name}", enable_auto_retile=True,
                             fusion_mask_7bit=fusion_mask, operator_mappings=operator_mappings)
         mapping, _ = auto_retile_mapping(workload, hw, mapping)
+        case_replay_command = replay_command
+        if slice_name is None:
+            try:
+                replay_tokens = shlex.split(replay_command)
+            except ValueError as exc:
+                raise ValueError(f"Invalid MiniCPM5 replay command: {exc}") from exc
+            if "--slice" not in replay_tokens:
+                replay_tokens.extend(["--slice", name])
+            case_replay_command = shlex.join(replay_tokens)
         output = run_perf_analysis(
             workload=workload, hw=hw, mapping=mapping, run_mode=run_mode,
             assumption_overrides=overrides or {},
             output_dir=output_dir / name,
-            replay_command=replay_command,
+            replay_command=case_replay_command,
         )
         formal_artifacts = ({filename: path.read_text(encoding="utf-8")
                              for filename, path in output.bundle.artifact_paths.items()}

@@ -137,6 +137,21 @@ class CalibrationCliRoutingTests(unittest.TestCase):
             self.assertEqual(len(workload["moe_spec"]["layer_histograms"]), 27)
             self.assertEqual(workload["moe_spec"]["routing_split"], "test")
             self.assertEqual(response["prediction_verdict"], "PARTIAL")
+            attribution = response["routing_source_attribution"]
+            self.assertEqual(attribution["captured_source"], "synthetic")
+            self.assertEqual(attribution["captured_dataset_id"], "mini-inference-2026-01")
+            self.assertEqual(attribution["captured_dataset_sha256"], response["routing_dataset_sha256"])
+            self.assertEqual(attribution["evidence_type"], "ANALYTICAL_DERIVATION")
+            self.assertFalse(attribution["hardware_measurement"])
+            self.assertEqual(attribution["captured_prediction_verdict"], "PARTIAL")
+            self.assertEqual(attribution["theoretical_prediction_verdict"], "PARTIAL")
+            self.assertEqual(
+                attribution["captured_minus_theoretical_cycles"],
+                attribution["captured_prediction_cycles"] - attribution["theoretical_prediction_cycles"],
+            )
+            self.assertNotEqual(attribution["captured_prediction_cycles"],
+                                attribution["theoretical_prediction_cycles"])
+            self.assertTrue(Path(response["theoretical_prediction_run_dir"]).is_dir())
             prediction_dir = Path(response["prediction_run_dir"])
             result = json.loads((prediction_dir / "result_evidence_ir.json").read_text())
             self.assertEqual(len(result["gate_results"]), 4)

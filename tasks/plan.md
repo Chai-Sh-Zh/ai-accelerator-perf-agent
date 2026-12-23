@@ -30,4 +30,15 @@ Baseline `8a62c60e0192bad854bccc47b129e0208adc5905` is M1a/M1b. This checklist t
 - [x] Complete the latest broad quick suite and static checks against the final integrated tree (185 passed, 3 skipped, 3 deselected, 234 subtests. Ruff, compileall, and diff checks passed).
 - [x] Record Tier 0 reference alignment and frozen hw_cfg integrity separately from silicon evidence.
 - [ ] Receive independent RTL/silicon profiles and real MiniCPM5 evaluation-set route captures before accuracy acceptance.
-- [ ] Commit/push only if separately requested.
+- [x] The initial delivery was pushed as 847403a on main.
+
+## Follow-up against GitHub main 847403a
+
+Source spec ai-accelerator-perf-agent-final-solution.md §§3, 5, 7 and 8. Independent tracks share the existing IR and CLI contracts. Keep the default 56-point grid comparable. Each track has a corresponding test entry in tasks/todo.md.
+
+1. Verify bounded FSM Tier C callbacks, resolved and skipped inputs, cancellation and retry paths. CLI choices remain replayable through the normalized RunManifest.
+2. Collect per-token expert choices and layer bias, then use validated 27-layer samples for shape-specific DES. Check token conservation, active weights, padding and source isolation.
+3. Extend compiler input across pinned L1 and DDR stream examples, bind optional context assertions and keep incomplete graph streams partial.
+4. Extend Level 2 with frozen seeded arrivals, reusable prefixes, mixed batching and queue metrics. Add HF SwiGLU and bound-symbolic-dimension ONNX lowering with explicit unsupported-input diagnostics.
+5. Audit five independent replays from a manifest, checking four core IR files, report and evidence hashes, coverage and tamper detection. The `prefill_fused` case has passed.
+6. Integrate the command paths and focused regressions. Broader M2 timing evidence remains valid from the previous recorded run. Real Tier 1/3/4 accuracy acceptance and production routing need the external §8.2 inputs.

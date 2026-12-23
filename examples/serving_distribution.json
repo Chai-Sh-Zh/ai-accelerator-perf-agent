@@ -1,0 +1,27 @@
+{
+  "source_id": "synthetic-distribution-example",
+  "scheduler": {
+    "policy": "decode_first_chunked",
+    "max_batch_size": 2,
+    "max_batch_tokens": 6,
+    "kv_capacity_bytes": 128,
+    "kv_bytes_per_token": 8,
+    "pinned_prefixes": {"system": 2}
+  },
+  "arrival_distribution": {
+    "seed": 2026,
+    "count": 4,
+    "start_ns": 0,
+    "interarrival_ns": [1, 2],
+    "templates": [
+      {"prompt_tokens": 4, "decode_steps": 2, "prefix_id": "system"},
+      {"prompt_tokens": 5, "decode_steps": 1, "prefix_id": "system"}
+    ]
+  },
+  "service_costs": {
+    "batch_ns": 2,
+    "prefill_token_ns": 1,
+    "decode_token_ns": 2,
+    "attention_pair_ns": 0
+  }
+}

@@ -1,12 +1,14 @@
-"""Read-only importer for the pinned assembler's single-slice L1 BF16 GEMM pipeline."""
+"""Read-only importer for pinned single-slice BF16 GEMM L1 and DDR pipelines."""
 
 from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import subprocess
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +20,14 @@ _HW_FILES = (
     "hardware_spec.h", "hardware_spec_0x0001_0001.h", "hw_cfg.h", "address_map.h", "hardware/address_map.csv",
     "regs/hsu_cmd.h", "regs/reg_field.h", "regs/mdma_desc.h", "regs/tae_desc.h",
     "regs/spec/mdma.csv", "regs/spec/tae.csv",
+    "regs/ldma_desc.h", "regs/spec/ldma.csv",
 )
 _COMPILER_FILES = (
     "assembler/include/hsu/hsu_instruction.h", "assembler/tools/stream_view.h",
     "assembler/examples/gemm_l1/gemm_l1_encode_example.cpp",
+    "assembler/examples/gemm_ddr/gemm_ddr_encode_example.cpp",
+    "assembler/include/common/memory_base.h", "assembler/include/hsu/ddr_window.h",
+    "assembler/src/ldst/ldma_command.h", "assembler/src/ldst/ldma_command.cpp",
 )
 # Checked against regs/hsu_cmd.h before accepting any input. Each payload beat occupies 8 bytes.
 _WRITE_LAYOUT = {
@@ -89,7 +95,7 @@ def _layout(sources: dict[str, bytes], engine: str) -> _Layout:
         raw = row["name"]
         if row["class"] != "set" or raw == "reserved" or raw.endswith("_reserved"):
             continue
-        name = re.sub(r"^reg_(?:mdma0_|tae_)?", "", raw)
+        name = re.sub(r"^reg_(?:mdma0_|tae_|ldma_)?", "", raw)
         address, width = int(row["address"], 0), int(row["width"])
         bits = [int(x) for x in row["bits"].strip("[]").split(":")]
         lsb, align = bits[-1], int(row["align"])
@@ -168,18 +174,25 @@ def _descriptor(data: bytes, writes: list[dict[str, Any]], engine: str, layout: 
 
 
 def _decode(data: bytes, layouts: dict[str, _Layout], ids: dict[str, int]) -> list[dict[str, Any]]:
-    sequence = [("mdma", ids["kEngDma0"]), ("mdma", ids["kEngDma0"]), ("tae", ids["kEngTae0"])]
+    writes = _writes(data)
+    sequence = ["mdma", "mdma", "tae"]
+    if writes[0]["engine_id"] == ids["kEngLdma0"]:
+        sequence = ["ldma", "ldma", *sequence, "ldma"]
+    engine_ids = {"mdma": ids["kEngDma0"], "tae": ids["kEngTae0"], "ldma": ids["kEngLdma0"]}
     group = []
     decoded = []
-    for write in _writes(data):
+    for write in writes:
         _check(len(decoded) < len(sequence), "Extra descriptor in HSU stream")
-        engine, expected_id = sequence[len(decoded)]
+        engine = sequence[len(decoded)]
+        expected_id = engine_ids[engine]
         _check(write["engine_id"] == expected_id, f"Unsupported engine ID/order at byte {write['offset']}")
         group.append(write)
         if write["start"]:
             decoded.append(_descriptor(data, group, engine, layouts[engine]))
             group = []
     _check(not group and len(decoded) == len(sequence), "Incomplete pipeline or missing START")
+    desc_ids = [desc["fields"]["desc_id"]["value"] for desc in decoded]
+    _check(len(set(desc_ids)) == len(desc_ids), "Duplicate descriptor IDs in pipeline")
     return decoded
 
 
@@ -204,7 +217,9 @@ def _buffer(base: int, length: int, size: int, space: str, memory: dict[str, Any
 
 
 def _recover_tile(descriptors: list[dict[str, Any]], memory: dict[str, Any]) -> dict[str, Any]:
-    lhs, rhs, tae = [{key: spec["value"] for key, spec in desc["fields"].items()} for desc in descriptors]
+    is_ddr = len(descriptors) == 6
+    values = [{key: spec["value"] for key, spec in desc["fields"].items()} for desc in descriptors]
+    lhs, rhs, tae = values[2:5] if is_ddr else values
     m, n, k = tae["W"], tae["K"], tae["C"]
     _check(min(m, n, k) > 0, "Empty GEMM tile")
     out_bytes = m * n * 2
@@ -218,6 +233,7 @@ def _recover_tile(descriptors: list[dict[str, Any]], memory: dict[str, Any]) -> 
         "odma_c": n, "odma_w": m, "odma_h": 1, "odma_n": 1,
         "odma_stride_c": 2, "odma_stride_w": n * 2, "odma_stride_h": out_bytes,
         "odma_stride_D": out_bytes, "odma_stride_n": out_bytes, "waitevtcnt_en": 1,
+        "setevtcnt_en": tae["setevtcnt_en"] if is_ddr else 0,
     }, {"desc_id", "W", "K", "C", "act_src_base", "act_src_len", "wgt_src_base", "wgt_src_len",
         "out_src_base", "out_src_len", "l0_act_pairs_num", "l0_vae_pairs_num", "l0_scale_act_num",
         "waitevtcnt_idx", "waitevtcnt_th"})
@@ -234,6 +250,9 @@ def _recover_tile(descriptors: list[dict[str, Any]], memory: dict[str, Any]) -> 
         size = k * count * 2
         expected = {"sc0_en": 1, "sc0_data_preci": 10, "setevtcnt_en": 1 << counter,
                     "sc0_dst_base": tae[f"{key}_src_base"], "sc0_dst_len": tae[f"{key}_src_len"]}
+        if is_ddr:
+            expected.update({"waitevtcnt_en": 1, "waitevtcnt_idx": lhs["waitevtcnt_idx"],
+                             "waitevtcnt_th": 1 if role == "lhs" else 2})
         for side in ("src", "dst"):
             for i, (dim, stride) in enumerate(((k, 2), (count, k * 2), (1, size), (1, size))):
                 expected[f"sc0_{side}_dimsize{i}"] = dim
@@ -258,24 +277,317 @@ def _recover_tile(descriptors: list[dict[str, Any]], memory: dict[str, Any]) -> 
     }
 
 
+def _check_context(context: dict[str, Any], descriptors: list[dict[str, Any]], tile: dict[str, Any],
+                   counters: set[int]) -> None:
+    """Reject assertions contradicted by the encoded L1 or DDR pipeline."""
+    _check(context["desc_ids"] == [desc["fields"]["desc_id"]["value"] for desc in descriptors],
+           "Compiler context descriptor IDs do not match the stream")
+    _check(context["slice_id"] == 0 and context["core_id"] == 0,
+           "Only slice 0 / core 0 locality is supported by this pipeline")
+    _check(context["active_slices"] == [0], "Command stream does not encode the declared active-slice set")
+    _check(context["tile_geometry"] == tile["geometry"], "Compiler context geometry disagrees with descriptors")
+    _check(all(context["initial_esu_counters"].get(str(counter)) == 0 for counter in counters),
+           "Compiler context must declare zero for all required ESU counter initial values")
+    _check(counters.issubset(context["exclusive_esu_counters"]),
+           "Compiler context must declare exclusive use of all pipeline ESU counters")
+
+
+def _recover_ddr(descriptors: list[dict[str, Any]], tile: dict[str, Any],
+                 sources: dict[str, bytes], memory: dict[str, Any], context: dict[str, Any] | None
+                 ) -> dict[str, Any]:
+    values = [{key: spec["value"] for key, spec in desc["fields"].items()} for desc in descriptors]
+    load_lhs, load_rhs, mdma_lhs, _, tae, store = values
+    load_counter = mdma_lhs["waitevtcnt_idx"]
+    tae_counter = tae["waitevtcnt_idx"]
+    store_counter = store["waitevtcnt_idx"]
+    _check(len({load_counter, tae_counter, store_counter}) == 3, "DDR pipeline event counters must be distinct")
+    _check(tae["setevtcnt_en"] == 1 << store_counter, "TAE completion does not signal the store counter")
+    snapshot = sources["hardware/address_map.csv"]
+    _check(f"// SHA-256: {sha256_bytes(snapshot)}" in sources["address_map.h"].decode(),
+           "Stale address map header")
+    windows = {row["name"]: row for row in csv.DictReader(io.StringIO(snapshot.decode()))
+               if row["scope"] == "window"}
+    core_base = int(windows["NPU_C0_CORE0"]["start"], 0)
+    m, n, k = (tile["geometry"][axis] for axis in ("M", "N", "K"))
+    transfers = []
+    for role, dims, ldma, l1, is_load in (
+        ("lhs", (k, m), load_lhs, tile["transfers"][0]["src"], True),
+        ("rhs", (k, n), load_rhs, tile["transfers"][1]["src"], True),
+        ("out", (n, m), store, tile["output"], False),
+    ):
+        size = dims[0] * dims[1] * 2
+        expected = {"dtype": 10, "src_is_ddr": int(is_load), "dst_is_ddr": int(not is_load),
+                    "esu_enable": 1, "src_dim_shape": 0xE4, "dst_dim_shape": 0xE4,
+                    "setevtcnt_en": 1 << load_counter if is_load else 0,
+                    "waitevtcnt_en": int(not is_load),
+                    "waitevtcnt_idx": 0 if is_load else store_counter,
+                    "waitevtcnt_th": 0 if is_load else 1}
+        dynamic = {"desc_id"}
+        buffers = {}
+        for side, is_ddr in (("src", is_load), ("dst", not is_load)):
+            for axis, (dim, stride) in enumerate(((dims[0], 2), (dims[1], dims[0] * 2), (1, size), (1, size))):
+                expected[f"{side}_dimsize_{axis}"] = dim
+                expected[f"{side}_stride_{axis}"] = stride
+            base = ldma[f"{side}_base_addr_l"] | (ldma[f"{side}_base_addr_h"] << 32)
+            length = ldma[f"{side}_length_l"] | (ldma[f"{side}_length_h"] << 32)
+            dynamic.update(f"{side}_{field}_{part}" for field in ("base_addr", "length") for part in ("l", "h"))
+            if is_ddr:
+                _check(size <= length <= memory["ddr_capacity_gb"] * 1024**3 and base + length <= 1 << 40,
+                       f"DDR {role} allocation out of range or too short")
+                _check(length % memory["l1_alignment_size_bytes"] == 0, "Unaligned DDR allocation")
+                region_value = context["ldma_ddr_region_addr"] if context else None
+                physical = (region_value << 8) + base if region_value is not None else None
+                if physical is not None:
+                    _check(physical + length <= memory["ddr_capacity_gb"] * 1024**3,
+                           f"Physical DDR {role} allocation exceeds configured capacity")
+                buffers[side] = {"space": "DDR", "encoded_base": base, "region_register_value": region_value,
+                                 "physical_base": physical,
+                                 "allocation_bytes": length, "payload_bytes": size}
+            else:
+                local = _buffer(base - core_base, length, size, "L1", memory)
+                _check(local["base"] == l1["base"] and local["payload_bytes"] <= l1["allocation_bytes"],
+                       f"LDMA {role} L1 endpoint differs from the compute pipeline")
+                buffers[side] = {**local, "bus_base": base, "core_id": 0}
+        _require_values(f"LDMA0({role})", ldma, expected, dynamic)
+        transfers.append({"role": role, "desc_id": ldma["desc_id"],
+                          "direction": "load" if is_load else "store", **buffers})
+    dependencies = [
+        {"counter": load_counter, "threshold": 1, "producer_desc_ids": [load_lhs["desc_id"]],
+         "consumer_desc_id": values[2]["desc_id"]},
+        {"counter": load_counter, "threshold": 2,
+         "producer_desc_ids": [load_lhs["desc_id"], load_rhs["desc_id"]],
+         "consumer_desc_id": values[3]["desc_id"]},
+        {"counter": tae_counter, "threshold": 2,
+         "producer_desc_ids": tile["event_dependency"]["producer_desc_ids"], "consumer_desc_id": tae["desc_id"]},
+        {"counter": store_counter, "threshold": 1, "producer_desc_ids": [tae["desc_id"]],
+         "consumer_desc_id": store["desc_id"]},
+    ]
+    if context is not None:
+        _check_context(context, descriptors, tile, {load_counter, tae_counter, store_counter})
+        _check(context["ldma_ddr_region_addr"] == 0,
+               "Only the compiler example's default-zero LDMA DDR region register is supported")
+    return {"transfers": transfers, "event_dependencies": dependencies,
+            "required_zero_counters": sorted({load_counter, tae_counter, store_counter}),
+            "ddr_region_register": {"address": 0x058, "name": "reg_ldma_ddr_region_addr",
+                                    "value": context["ldma_ddr_region_addr"] if context else None,
+                                    "initialized_in_stream": False,
+                                    "value_source": "hash_bound_context_assertion" if context else None},
+            "initial_counter_values": ({str(counter): context["initial_esu_counters"][str(counter)]
+                                        for counter in sorted({load_counter, tae_counter, store_counter})}
+                                       if context else None),
+            "exclusive_counter_use_declared": bool(context),
+            "runtime_trace_sha256": context["runtime_trace_sha256"] if context else None,
+            "runtime_preconditions_declared": bool(context),
+            # Context is a hash-bound declaration. It cannot independently prove runtime state.
+            "runtime_preconditions_verified": False,
+            "graph_binding": context,
+            # A whole_graph flag in context is an assertion until an independent graph/runtime
+            # artifact is checked. Keep verification false to avoid upgrading PARTIAL evidence.
+            "whole_graph_binding_verified": False,
+            "whole_graph_binding_declared": bool(context and context["whole_graph"])}
+
+
+def _parse_context(context_json: bytes | None, stream_sha: str) -> dict[str, Any] | None:
+    if context_json is None:
+        return None
+    try:
+        context = json.loads(context_json)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid compiler context JSON: {exc}") from exc
+    required = {"schema_version", "stream_sha256", "desc_ids", "op_id", "slice_id", "core_id",
+                "active_slices", "tile_geometry", "ldma_ddr_region_addr", "initial_esu_counters",
+                "exclusive_esu_counters", "runtime_trace_sha256", "whole_graph"}
+    _check(isinstance(context, dict) and set(context) == required, "Invalid compiler_context.v1 fields")
+    _check(context["schema_version"] == "compiler_context.v1", "Unsupported compiler context schema")
+    _check(context["stream_sha256"] == stream_sha, "Compiler context is bound to another stream")
+    _check(len(stream_sha) == 64, "Invalid command stream SHA-256")
+    _check(isinstance(context["desc_ids"], list) and all(type(value) is int for value in context["desc_ids"]),
+           "Compiler context desc_ids must be integer array")
+    _check(isinstance(context["op_id"], str) and bool(context["op_id"].strip()), "Invalid compiler context op_id")
+    _check(type(context["slice_id"]) is int and type(context["core_id"]) is int,
+           "Compiler context slice/core IDs must be integers")
+    _check(isinstance(context["active_slices"], list) and all(type(value) is int for value in context["active_slices"]),
+           "Compiler context active_slices must be an integer array")
+    _check(isinstance(context["tile_geometry"], dict)
+           and set(context["tile_geometry"]) == {"M", "N", "K", "batch"}
+           and all(type(value) is int and value > 0 for value in context["tile_geometry"].values()),
+           "Invalid compiler context tile_geometry")
+    _check(type(context["ldma_ddr_region_addr"]) is int and 0 <= context["ldma_ddr_region_addr"] < 1 << 32,
+           "Invalid LDMA DDR region register value")
+    _check(isinstance(context["initial_esu_counters"], dict)
+           and all(re.fullmatch(r"[0-9]|1[0-5]", key) and type(value) is int and 0 <= value < 1 << 16
+                   for key, value in context["initial_esu_counters"].items()),
+           "Invalid compiler context ESU counter state")
+    _check(isinstance(context["exclusive_esu_counters"], list)
+           and all(type(value) is int and 0 <= value < 16 for value in context["exclusive_esu_counters"]),
+           "Invalid compiler context exclusive_esu_counters")
+    _check(context["runtime_trace_sha256"] is None or
+           (isinstance(context["runtime_trace_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", context["runtime_trace_sha256"])),
+           "Invalid runtime trace SHA-256")
+    _check(context["runtime_trace_sha256"] is not None,
+           "Compiler context must identify a runtime-state evidence artifact")
+    _check(type(context["whole_graph"]) is bool, "Compiler context whole_graph must be boolean")
+    return context
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _manifest_path(root: Path, value: Any, label: str) -> Path:
+    _check(isinstance(value, str) and value and not Path(value).is_absolute(),
+           f"Graph manifest {label} must be a relative path")
+    path = (root / value).resolve()
+    root_resolved = root.resolve()
+    _check(path == root_resolved or root_resolved in path.parents,
+           f"Graph manifest {label} escapes manifest directory")
+    return path
+
+
+def import_graph_descriptors(manifest: bytes, *, manifest_dir: Path, hw_cfg_dir: Path,
+                             hw_cfg_commit: str, compiler_dir: Path | None = None) -> dict[str, Any]:
+    """Import multiple pinned streams and aggregate them into an evidence-backed graph manifest.
+
+    A manifest binds each operator to a stream SHA and optional context assertion. It does
+    not invent outer tiling, global slice placement or runtime facts. Consequently the
+    aggregate remains PARTIAL even when every listed stream decodes successfully.
+    """
+    try:
+        payload = json.loads(manifest)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid compiler graph manifest JSON: {exc}") from exc
+    required = {"schema_version", "graph_id", "operators", "edges"}
+    _check(isinstance(payload, dict) and set(payload).issubset(
+        required | {"expected_active_slices", "graph_complete"}),
+           "Invalid compiler graph manifest fields")
+    _check(required.issubset(payload), "Compiler graph manifest is missing required fields")
+    _check(payload["schema_version"] == "compiler_graph_manifest.v1",
+           "Unsupported compiler graph manifest schema")
+    _check(isinstance(payload["graph_id"], str) and payload["graph_id"].strip(),
+           "Compiler graph manifest graph_id must be non-empty")
+    operators = payload["operators"]
+    _check(isinstance(operators, list) and operators, "Compiler graph manifest operators must be non-empty")
+    expected_slices = payload.get("expected_active_slices")
+    if "expected_active_slices" in payload:
+        _check(isinstance(expected_slices, list) and expected_slices
+               and all(type(item) is int and 0 <= item < 4 for item in expected_slices)
+               and len(expected_slices) == len(set(expected_slices)), "Invalid expected_active_slices")
+    operator_ids: set[str] = set()
+    plans: list[dict[str, Any]] = []
+    stream_hashes: dict[str, str] = {}
+    for index, entry in enumerate(operators):
+        _check(isinstance(entry, dict), f"Graph manifest operator {index} must be an object")
+        allowed = {"op_id", "stream_path", "stream_sha256", "context_path"}
+        _check(set(entry).issubset(allowed) and {"op_id", "stream_path", "stream_sha256"}.issubset(entry),
+               f"Graph manifest operator {index} has invalid fields")
+        op_id = entry["op_id"]
+        _check(isinstance(op_id, str) and op_id.strip() and op_id not in operator_ids,
+               f"Graph manifest duplicate or invalid op_id {op_id!r}")
+        operator_ids.add(op_id)
+        declared_sha = entry["stream_sha256"]
+        _check(isinstance(declared_sha, str) and _SHA256_RE.fullmatch(declared_sha),
+               f"Graph manifest {op_id} has invalid stream_sha256")
+        stream_path = _manifest_path(manifest_dir, entry["stream_path"], f"stream_path for {op_id}")
+        try:
+            stream = stream_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"Cannot read graph manifest stream for {op_id}: {exc}") from exc
+        actual_sha = sha256_bytes(stream)
+        _check(actual_sha == declared_sha, f"Graph manifest stream hash mismatch for {op_id}")
+        context_json = None
+        if "context_path" in entry:
+            context_path = _manifest_path(manifest_dir, entry["context_path"], f"context_path for {op_id}")
+            try:
+                context_json = context_path.read_bytes()
+            except OSError as exc:
+                raise ValueError(f"Cannot read graph manifest context for {op_id}: {exc}") from exc
+        plan = import_descriptors(stream, hw_cfg_dir=hw_cfg_dir, hw_cfg_commit=hw_cfg_commit,
+                                  compiler_dir=compiler_dir, context_json=context_json)
+        if context_json is not None:
+            _check(plan["context_binding"]["op_id"] == op_id,
+                   f"Compiler context op_id does not match graph manifest operator {op_id}")
+        plan["manifest_op_id"] = op_id
+        plans.append(plan)
+        stream_hashes[op_id] = actual_sha
+    edges = payload["edges"]
+    _check(isinstance(edges, list), "Compiler graph manifest edges must be an array")
+    dependencies = TopologicalSorter()
+    seen_edges: set[tuple[str, str, str | None]] = set()
+    for index, edge in enumerate(edges):
+        _check(isinstance(edge, dict) and set(edge).issubset({"producer", "consumer", "tensor_id"})
+               and {"producer", "consumer"}.issubset(edge),
+               f"Graph manifest edge {index} is invalid")
+        producer, consumer = edge["producer"], edge["consumer"]
+        _check(isinstance(producer, str) and producer in operator_ids
+               and isinstance(consumer, str) and consumer in operator_ids,
+               f"Graph manifest edge {index} references an unknown operator")
+        _check(producer != consumer, f"Graph manifest edge {index} cannot self-reference")
+        if "tensor_id" in edge:
+            _check(isinstance(edge["tensor_id"], str) and edge["tensor_id"].strip(),
+                   f"Graph manifest edge {index} tensor_id must be non-empty")
+        key = (producer, consumer, edge.get("tensor_id"))
+        _check(key not in seen_edges, f"Graph manifest edge {index} is a duplicate")
+        seen_edges.add(key)
+        dependencies.add(consumer, producer)
+    try:
+        dependencies.prepare()
+    except CycleError as exc:
+        raise ValueError("Graph manifest contains a dependency cycle") from exc
+    graph_complete_declared = payload.get("graph_complete", False)
+    _check(type(graph_complete_declared) is bool, "graph_complete must be boolean")
+    observed_slices = sorted({int(plan["tile"]["slice"]) for plan in plans if "tile" in plan})
+    if expected_slices is not None:
+        _check(set(observed_slices).issubset(expected_slices), "expected_active_slices excludes a decoded slice")
+    missing = [
+        "Outer graph tiling and operator-to-tensor shape binding are not encoded in command streams",
+        "Global four-slice placement and inter-operator scheduling require compiler graph evidence",
+        "Runtime ESU initialization and retirement require an independent runtime trace",
+    ]
+    return {
+        "schema_version": "compiler_graph_mapping_plan.v1",
+        "result_verdict": "PARTIAL",
+        "graph": {"graph_id": payload["graph_id"], "operator_ids": sorted(operator_ids),
+                  "expected_active_slices": sorted(expected_slices) if expected_slices is not None else None,
+                  "observed_stream_slices": observed_slices,
+                  "graph_complete_declared": graph_complete_declared,
+                  "graph_complete_verified": False,
+                  "global_slice_placement_verified": False},
+        "operators": plans,
+        "edges": edges,
+        "coverage": {"operator_count": len(plans), "edge_count": len(edges),
+                     "all_stream_hashes_verified": True,
+                     "all_operator_streams_decoded": True,
+                     "global_slice_placement_verified": False,
+                     "mapping_ir_verified": False,
+                     "runtime_trace_verified": False},
+        "stream_sha256": stream_hashes,
+        "missing_for_complete_mapping_ir": missing,
+        "source_manifest_sha256": sha256_bytes(manifest),
+    }
+
+
 def _provenance(sources: dict[str, bytes], revision: str) -> dict[str, Any]:
     return {"commit_sha": revision, "files_sha256": {path: sha256_bytes(data) for path, data in sources.items()}}
 
 
 def import_descriptors(stream: bytes, *, hw_cfg_dir: Path, hw_cfg_commit: str,
-                       compiler_dir: Path | None = None) -> dict[str, Any]:
+                       compiler_dir: Path | None = None, context_json: bytes | None = None) -> dict[str, Any]:
     """Recover a tile, keeping graph-wide and runtime facts absent from the stream explicit."""
     _check(hw_cfg_commit == HW_CFG_PINNED_COMMIT_SHA, f"Unsupported hw_cfg revision {hw_cfg_commit}")
     _check(bool(stream), "Empty HSU command stream")
+    context = _parse_context(context_json, sha256_bytes(stream))
     sources = _verified_sources(hw_cfg_dir, HW_CFG_PINNED_COMMIT_SHA, _HW_FILES)
     try:
         hw = parse_hw_cfg_directory(hw_cfg_dir, expected_commit_sha=HW_CFG_PINNED_COMMIT_SHA)
     except HwCfgAdapterError as exc:
         raise ValueError(str(exc)) from exc
     _check_hsu(sources["regs/hsu_cmd.h"].decode())
-    layouts = {engine: _layout(sources, engine) for engine in ("mdma", "tae")}
+    layouts = {engine: _layout(sources, engine) for engine in ("ldma", "mdma", "tae")}
     descriptors = _decode(stream, layouts, hw["hsu_enum"])
     tile = _recover_tile(descriptors, hw["memory"])
+    ddr = _recover_ddr(descriptors, tile, sources, hw["memory"], context) if len(descriptors) == 6 else None
+    if ddr is None and context is not None:
+        _check_context(context, descriptors, tile, {tile["event_dependency"]["counter"]})
     compiler = None
     if compiler_dir is not None:
         checked = _verified_sources(compiler_dir, COMPILER_COMMIT, _COMPILER_FILES)
@@ -285,13 +597,17 @@ def import_descriptors(stream: bytes, *, hw_cfg_dir: Path, hw_cfg_commit: str,
         "input": {"sha256": sha256_bytes(stream), "size_bytes": len(stream), "declared_hw_cfg_commit": hw_cfg_commit},
         "provenance": {"hw_cfg": _provenance(sources, hw_cfg_commit), "compiler_reference": compiler,
                        "binary_build_verified": False, "hardware_execution_verified": False},
+        # Context JSON is retained as a hash-bound declaration. Its fields are not
+        # evidence of graph completeness or runtime state by themselves.
+        "context_sha256": sha256_bytes(context_json) if context_json is not None else None,
+        "context_binding": context,
+        "context_binding_verified": False,
         "pipeline": {"descriptors": descriptors, "hsu_wait": {"opcode": _WAIT, "offset": len(stream) - 8}},
-        "tile": tile, "mapping_ir": None,
+        "tile": tile, "ddr_schedule": ddr, "mapping_ir": None,
         "missing_for_complete_mapping_ir": [
             "Whole-graph op_id bindings and outer M/N/K tiling",
             "Global slice placement and inter-slice scheduling",
-            "DDR materialization and L1 refill schedule",
-            "Runtime ESU counter initial state and absence of intervening increments",
+            "Runtime ESU counter state and absence of intervening increments are not independently verified",
         ],
         "source_conflicts": [
             "The act_src_base description in regs/spec/tae.csv quotes an older L0 origin. "

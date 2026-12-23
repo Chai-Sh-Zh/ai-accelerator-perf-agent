@@ -14,6 +14,7 @@ from pathlib import Path
 from perf_agent import serving_cli
 from perf_agent.adapters.model_ingest import (
     hf_linear_workload,
+    hf_mlp_workload,
     inspect_hf_snapshot,
     inspect_onnx,
     onnx_linear_workload,
@@ -157,3 +158,38 @@ class TestModelIngest(unittest.TestCase):
             onnx_linear_workload(inv)
         self.assertEqual(self._cli("onnx", path, "--lower"), 2)
         self.assertFalse((self.out / "prediction").exists())
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_symbolic_dim_binding_and_pointwise_nodes(self):
+        helper = onnx.helper
+        x = helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT16, ["S", 32])
+        y = helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT16, ["S", 32])
+        weight = helper.make_tensor("w", onnx.TensorProto.FLOAT16, [32, 32], [0] * 1024)
+        nodes = [helper.make_node("MatMul", ["x", "w"], ["z"]),
+                 helper.make_node("Sigmoid", ["z"], ["g"]),
+                 helper.make_node("Mul", ["g", "z"], ["y"])]
+        path = self.root / "symbolic.onnx"
+        graph = helper.make_graph(nodes, "swiglu_part", [x], [y], [weight])
+        onnx.save_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+        inventory = inspect_onnx(path)
+        with self.assertRaisesRegex(ValueError, "bound"):
+            onnx_linear_workload(inventory)
+        workload = onnx_linear_workload(inventory, {"S": 8})
+        self.assertEqual([op.op_type for op in workload.operators], ["linear", "sigmoid", "mul"])
+        self.assertEqual(workload.seq_len, 8)
+        self.assertEqual(len(workload.edges), 3)
+        self.assertEqual(self._cli("onnx", path, "--lower", "--dim", "S=8"), 0)
+
+    def test_hf_swiglu_mlp_lowering(self):
+        prefix = "model.layers.0.mlp"
+        metadata = {
+            f"{prefix}.gate_proj.weight": {"dtype": "BF16", "shape": [4, 8], "elements": 32},
+            f"{prefix}.up_proj.weight": {"dtype": "BF16", "shape": [4, 8], "elements": 32},
+            f"{prefix}.down_proj.weight": {"dtype": "BF16", "shape": [8, 4], "elements": 32},
+        }
+        inventory = {"format": "hf", "weights": metadata, "config": {"hidden_size": 8, "intermediate_size": 4},
+                     "metadata_hash": "abc", "config_hash": "def"}
+        workload = hf_mlp_workload(inventory, prefix, 2)
+        self.assertEqual([op.op_type for op in workload.operators], ["linear", "linear", "swiglu", "linear"])
+        self.assertEqual(workload.parsed_total_params(), 96)
+        self.assertEqual(len(workload.edges), 3)

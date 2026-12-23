@@ -120,3 +120,42 @@ class TestServingLevel2(unittest.TestCase):
             manifest = json.loads((root / "out" / "evidence_manifest.json").read_text())
             self.assertGreater(len(manifest["records"]), 12)
             self.assertTrue(all(record["coverage_tag"] == "extrapolated" for record in manifest["records"]))
+
+    def test_sampled_trace_and_replay_artifact(self):
+        payload = json.loads(EXAMPLE.read_text())
+        payload.pop("arrivals")
+        payload["arrival_distribution"] = {
+            "seed": 47, "count": 3, "start_ns": 0, "interarrival_ns": [1, 2],
+            "templates": [{"prompt_tokens": 2, "decode_steps": 1, "prefix_id": "shared"}],
+        }
+        payload["scheduler"]["reusable_prefixes"] = {"shared": 1}
+        trace = ServingScenario.from_dict(payload)
+        repeated = ServingScenario.from_dict(payload)
+        self.assertEqual(trace.arrivals, repeated.arrivals)
+        payload.pop("timings", None)
+        payload["service_costs"] = {
+            "batch_ns": 1, "prefill_token_ns": 1, "decode_token_ns": 1, "attention_pair_ns": 0,
+        }
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            source = Path(tmp) / "scenario.json"
+            source.write_text(json.dumps(payload))
+            args = argparse.Namespace(command="serve", input=source, out_dir=Path(tmp) / "out")
+            self.assertEqual(serving_cli.run(args), 0)
+            replay = json.loads((args.out_dir / "serving_trace.json").read_text())
+            replayed = simulate_serving(ServingScenario.from_dict(replay))
+            original = json.loads((args.out_dir / "serving_result.json").read_text())
+            self.assertEqual(replayed["scenario_hash"], original["scenario_hash"])
+            self.assertEqual(original["summary"]["prefix_hit_tokens"], 2)
+
+    def test_decode_first_chunked_mixed_shape_and_token_budget(self):
+        s = ServingScenario(
+            "mixed", Scheduler("decode_first_chunked", 2, 128, 8, (), max_batch_tokens=4),
+            (Request("a", 0, 3, 2), Request("b", 2, 2, 1)),
+            (StepTiming("prefill", (3,), (0,), 4),
+             StepTiming("mixed", (1, 2), (3, 0), 5, ("decode", "prefill")),
+             StepTiming("decode", (1, 1), (4, 2), 2)),
+        )
+        # Mixed row shapes are accepted explicitly, and token budget never exceeds four.
+        result = simulate_serving(s)
+        self.assertTrue(any(event["phase"] == "mixed" for event in result["events"]))
+        self.assertTrue(all(sum(event["query_tokens"]) <= 4 for event in result["events"]))

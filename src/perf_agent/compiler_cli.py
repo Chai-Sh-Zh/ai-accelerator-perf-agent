@@ -9,23 +9,42 @@ from perf_agent.ir.base import canonical_json, sha256_bytes
 
 
 def register_parser(sub: argparse._SubParsersAction) -> None:
-    parser = sub.add_parser("import-descriptors", help="Recover the supported L1 BF16 GEMM tile from an HSU stream")
-    parser.add_argument("--input", type=Path, required=True, help="Little-endian HSU stream including final Wait")
+    parser = sub.add_parser("import-descriptors", help="Recover supported BF16 GEMM tiles or aggregate a graph manifest")
+    parser.add_argument("--input", type=Path, help="Little-endian HSU stream including final Wait")
+    parser.add_argument("--manifest", type=Path,
+                        help="Graph manifest binding multiple operator streams and optional contexts")
     parser.add_argument("--hw-cfg-dir", type=Path, required=True, help="Pinned hw_cfg Git checkout")
     parser.add_argument("--hw-cfg-commit", required=True, help="Full hardware revision declared for this input")
     parser.add_argument("--compiler-dir", type=Path, help="Optional ai_compiler source checkout to cross-check")
+    parser.add_argument("--context", type=Path,
+                        help="Optional JSON assertions bound to this command stream SHA-256")
     parser.add_argument("--out-dir", type=Path, required=True)
 
 
 def run(args: argparse.Namespace) -> int:
-    from perf_agent.adapters.compiler_descriptor import import_descriptors
+    from perf_agent.adapters.compiler_descriptor import import_descriptors, import_graph_descriptors
 
     try:
-        plan = import_descriptors(args.input.read_bytes(), hw_cfg_dir=args.hw_cfg_dir,
-                                  hw_cfg_commit=args.hw_cfg_commit, compiler_dir=args.compiler_dir)
-        name = "compiler_mapping_plan.json"
+        if bool(args.input) == bool(args.manifest):
+            raise ValueError("Specify exactly one of --input or --manifest")
+        if args.manifest:
+            if args.context:
+                raise ValueError("Use per-operator context_path entries inside --manifest")
+            plan = import_graph_descriptors(args.manifest.read_bytes(), manifest_dir=args.manifest.parent,
+                                            hw_cfg_dir=args.hw_cfg_dir, hw_cfg_commit=args.hw_cfg_commit,
+                                            compiler_dir=args.compiler_dir)
+            name = "compiler_graph_mapping_plan.json"
+        else:
+            plan = import_descriptors(args.input.read_bytes(), hw_cfg_dir=args.hw_cfg_dir,
+                                      hw_cfg_commit=args.hw_cfg_commit, compiler_dir=args.compiler_dir,
+                                      context_json=args.context.read_bytes() if args.context else None)
+            name = "compiler_mapping_plan.json"
         payload = plan
-        status = {"result_verdict": plan["result_verdict"], "tile": plan["tile"], "artifact": name}
+        status = {"result_verdict": plan["result_verdict"], "artifact": name}
+        if "tile" in plan:
+            status["tile"] = plan["tile"]
+        if "graph" in plan:
+            status["graph"] = plan["graph"]
         code = 0
     except (OSError, ValueError) as exc:
         name = "input_diagnostic.json"
