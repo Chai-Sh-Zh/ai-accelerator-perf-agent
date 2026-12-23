@@ -83,12 +83,27 @@ less than 10 seconds and less than one second, respectively.
 ## Recorded verification
 
 The full-system schedule was verified on 2026-12-23 with CPython 3.11.18 on
-x86-64, binding the single process to eight distinct physical cores with
+x86-64, binding the single process to eight logical CPUs with
 `taskset -c 0-7`. The host has additional cores. End-to-end wall times including
 JSON, self-contained HTML and Parquet export were 3.74 seconds cold and 0.60
 seconds cached. Cache metadata changed from miss to hit. The three exported
 artifacts were byte-identical between the two runs. All pre-existing values and
 representative events in the 56 rows matched the preceding implementation.
+
+After integrating approved Tier 1 calibration, the 56-point baseline with the
+same affinity and Parquet export took 4.73 seconds cold and 0.97 seconds warm.
+Solver times were 3.9928 and 0.1349 seconds. The 46 `COMPLETE` rows, nine
+`DDR_CAPACITY_OOM` rows and one `CONTEXT_WINDOW_EXCEEDED` row were identical
+across both runs. JSON, HTML and Parquet exports matched byte-for-byte. This
+shared host provides local timing evidence. A dedicated reference host remains
+necessary for benchmark certification.
+
+Optional `--calibration-store`, `--calibration-version`, `--cache-state` and
+`--sw-revision` must be supplied together. The sweep validates the Tier 1
+record before cache lookup and records the effective version and scope in
+`scan_metadata.json` and the HTML report. Device cache state describes the
+measurement regime. Sweep cache hits describe reuse of analytical results.
+The [calibration guide](calibration.md) describes the approval requirements.
 
 The focused DES, scan, cache, Parquet and HTML suite passed 26 tests plus four
 subtests. Offline Chrome checks selected chunk 256, MoE layer 27, the final

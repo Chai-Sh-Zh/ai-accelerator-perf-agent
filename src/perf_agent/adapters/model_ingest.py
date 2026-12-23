@@ -267,7 +267,7 @@ def hf_mlp_workload(inventory: dict[str, Any], prefix: str, tokens: int) -> Work
 
 
 def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str, int] | None = None) -> WorkloadIR:
-    """Lower a static W16A16 MatMul plus selected pointwise DAG to Workload IR."""
+    """Lower a static W16A16 MatMul and supported pointwise DAG to Workload IR."""
     if inventory["format"] != "onnx" or not inventory["nodes"]:
         raise ValueError("Expected a nonempty ONNX DAG")
     tensors, weights = inventory["tensors"], inventory["weights"]
@@ -293,6 +293,8 @@ def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str
     producers: dict[str, str] = {}
     used = set()
     prefix = None
+    rank = None
+    graph_inputs = set(inventory["inputs"])
     for node in inventory["nodes"]:
         op_type = node["op_type"]
         inputs, outputs = node["inputs"], node["outputs"]
@@ -309,7 +311,7 @@ def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str
                 raise ValueError("MatMul must have two inputs")
             x, w = inputs
             if (w not in weights or w in used or w in inventory["inputs"] or x in weights
-                    or x not in tensors):
+                    or x not in tensors or (x not in producers and x not in graph_inputs)):
                 raise ValueError("Expected static unique initializer and inferred activation for MatMul")
             used.add(w)
             shape, weight_shape = concrete(tensors[x]["shape"]), concrete(weights[w]["shape"])
@@ -321,6 +323,7 @@ def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str
                     or (prefix is not None and prefix != dims)):
                 raise ValueError("Inconsistent MatMul dimensions")
             prefix = dims
+            rank = len(shape)
             dtypes = {tensors[x]["dtype"], tensors[out]["dtype"], weights[w]["dtype"]}
             if len(dtypes) != 1 or not dtypes <= {"FLOAT16", "BFLOAT16"}:
                 raise ValueError("Only W16A16 MatMul is supported")
@@ -328,22 +331,54 @@ def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str
             op = _linear(node["node_id"], m, k, n)
         else:
             arity = 1 if op_type == "Sigmoid" else 2
-            if len(inputs) != arity or any(name not in tensors for name in inputs):
+            if len(inputs) != arity or any(
+                name not in tensors and not (op_type == "Add" and name in weights) for name in inputs
+            ):
                 raise ValueError(f"ONNX {op_type} needs {arity} inferred tensor inputs")
-            input_shapes = [concrete(tensors[name]["shape"]) for name in inputs]
-            if any(shape != out_shape for shape in input_shapes):
+            if rank is None or len(out_shape) != rank:
+                raise ValueError("Pointwise nodes must follow a supported MatMul at the same tensor rank")
+            input_shapes = [concrete(tensors[name]["shape"]) if name in tensors else None for name in inputs]
+            bias_name = None
+            if op_type == "Add" and len(inputs) == 2:
+                initializer_inputs = [name for name in inputs if name in weights]
+                activation_inputs = [name for name in inputs if name in producers]
+                if len(initializer_inputs) == 1 and len(activation_inputs) == 1:
+                    bias_name = initializer_inputs[0]
+                    activation_name = activation_inputs[0]
+                    if bias_name in graph_inputs:
+                        raise ValueError("Bias initializer cannot also be a runtime graph input")
+                    activation_shape = concrete(tensors[activation_name]["shape"])
+                    bias_shape = concrete(weights[bias_name]["shape"])
+                    if rank != 3 or activation_shape != out_shape or len(bias_shape) not in (1, 2, 3):
+                        raise ValueError("Initializer bias Add is supported only for rank-3 activations")
+                    padded_bias = [1] * (3 - len(bias_shape)) + bias_shape
+                    if padded_bias != [1, 1, out_shape[-1]]:
+                        raise ValueError("Bias Add supports only channel-wise [N], [1,N] or [1,1,N] broadcast")
+                    if (weights[bias_name]["dtype"] != tensors[activation_name]["dtype"]
+                            or tensors[out]["dtype"] != tensors[activation_name]["dtype"]):
+                        raise ValueError("Bias Add requires matching W16A16 dtypes")
+                    if bias_name in used:
+                        raise ValueError("An ONNX initializer may be consumed only once")
+                    used.add(bias_name)
+                elif initializer_inputs:
+                    raise ValueError("Bias Add requires exactly one initializer and one supported activation input")
+            if bias_name is None and any(shape != out_shape for shape in input_shapes):
                 raise ValueError("Pointwise ONNX nodes require exact same-shaped inputs without broadcasting")
-            if op_type != "Sigmoid" and any(name not in producers for name in inputs):
-                raise ValueError("Binary ONNX pointwise nodes require both inputs from supported graph operators")
-            if any(tensors[name]["dtype"] != tensors[out]["dtype"] for name in inputs) or tensors[out]["dtype"] not in {"FLOAT16", "BFLOAT16"}:
+            activation_inputs = [name for name in inputs if name != bias_name]
+            if any(name not in producers for name in activation_inputs):
+                raise ValueError("Pointwise ONNX nodes must consume outputs from supported graph operators")
+            if bias_name is None and any(tensors[name]["dtype"] != tensors[out]["dtype"] for name in inputs):
+                raise ValueError("Only same-dtype W16A16 pointwise nodes are supported")
+            if tensors[out]["dtype"] not in {"FLOAT16", "BFLOAT16"}:
                 raise ValueError("Only same-dtype W16A16 pointwise nodes are supported")
             m = math.prod(out_shape[:-1])
             n = out_shape[-1]
             op = OperatorNode(op_id=node["node_id"], op_type={"Sigmoid": "sigmoid", "Mul": "mul", "Add": "add"}[op_type],
                               engine_hint=EngineType.VAE, quant_format=QuantFormat.W16A16,
                               is_mac_op=False, m_tokens=m, k_dim=0, n_dim=n,
-                              vector_elements=math.prod(out_shape), param_count=0)
-            dims = (1, m)
+                              vector_elements=math.prod(out_shape),
+                              param_count=weights[bias_name]["elements"] if bias_name is not None else 0)
+            dims = tuple(out_shape[:-1]) if len(out_shape) == 3 else (1, out_shape[0])
             if prefix is not None and prefix != dims:
                 raise ValueError("Inconsistent pointwise batch and token dimensions")
             prefix = dims
@@ -354,10 +389,15 @@ def onnx_linear_workload(inventory: dict[str, Any], dimension_bindings: dict[str
                 edges.append(TensorEdge(f"e{len(edges)}", producers[name], op.op_id, name, size,
                                         ResidencyState.MATERIALIZED_DDR))
         producers[out] = op.op_id
-    if used != weights.keys() or prefix is None or not set(inventory["outputs"]) <= producers.keys():
+    consumed_inputs = {name for node in inventory["nodes"] for name in node["inputs"] if name in graph_inputs}
+    graph_outputs = set(inventory["outputs"])
+    consumed_values = {name for node in inventory["nodes"] for name in node["inputs"]}
+    terminal_values = {name for name in producers if name not in consumed_values}
+    if (used != weights.keys() or prefix is None or not set(inventory["outputs"]) <= producers.keys()
+            or consumed_inputs != graph_inputs or not terminal_values <= graph_outputs):
         raise ValueError("Cannot lower a graph with unaccounted weights or outputs")
     return WorkloadIR(workload_id="onnx_matmul", source_id=f"onnx:{inventory['config_hash']}",
                       config_hash=inventory["config_hash"], execution_phase=ExecutionPhase.PREFILL,
                       batch_size=prefix[0], seq_len=prefix[1], kv_len=0, chunk_size=None,
                       expected_total_params=inventory["elements"], operators=tuple(operators), edges=tuple(edges),
-                      notes="Static MatMul and pointwise DAG with DDR-materialized intermediate edges")
+                      notes="Static shared-weight MatMul and supported pointwise DAG with DDR-materialized edges")

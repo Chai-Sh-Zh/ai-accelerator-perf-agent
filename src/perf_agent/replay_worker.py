@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+from perf_agent.calibration.cli import add_routing_parser, add_tier1_options, apply_tier1_options
 from perf_agent.ir.base import (
     OptimalityLevel,
     QuantFormat,
@@ -38,7 +39,7 @@ def _parse_overrides(items: list[str]) -> dict[str, object]:
 
 
 def _run_perf_agent(args: argparse.Namespace) -> int:
-    hw = load_hardware_performance_ir(profile_id=args.profile)
+    hw = apply_tier1_options(args, load_hardware_performance_ir(profile_id=args.profile))
     quant = QuantFormat(args.quant)
     if args.workload == "q_gate_proj":
         workload = make_q_gate_proj_workload(
@@ -107,6 +108,15 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--out-dir", type=Path, required=True)
     run.add_argument("--store-root", type=Path, required=True)
     run.add_argument("--recorded-replay-command", required=True)
+    add_tier1_options(run)
+    # The calibration CLI owns routing argument validation and lowering. The
+    # worker only substitutes an isolated output path and the recorded command.
+    routing = add_routing_parser(sub)
+    routing.add_argument("--recorded-replay-command", required=True)
+    from perf_agent.serving_cli import add_ingest_parser
+
+    ingest = add_ingest_parser(sub)
+    ingest.add_argument("--recorded-replay-command", required=True)
     minicpm = sub.add_parser("minicpm5")
     minicpm.add_argument("--mode", choices=("official", "scenario"), default="scenario")
     minicpm.add_argument("--alpha", type=float, default=1.0)
@@ -118,6 +128,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run":
         return _run_perf_agent(args)
+    if args.command == "routing-stats":
+        from perf_agent.calibration.cli import run as run_routing
+        return run_routing(args, replay_command_override=args.recorded_replay_command)
+    if args.command == "ingest-model":
+        from perf_agent.serving_cli import run as run_ingest
+        return run_ingest(args, replay_command_override=args.recorded_replay_command)
     return _run_minicpm(args)
 
 

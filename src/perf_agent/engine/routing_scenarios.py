@@ -211,12 +211,13 @@ def _active_weight_metrics(layer_executions: tuple[tuple[int, ...], ...]) -> dic
     base = topology.weight_bytes(active=True) - groups["routed"] * qbytes
     active = tuple(sum(value > 0 for value in histogram) for histogram in layer_executions)
     total = base + math.fsum(count * expert_bytes for count in active)
-    moe_layers = topology.layers - 1
+    moe_layers = len(layer_executions)
     return {"quant_format": "W4A16_G128_SCALE", "expert_weight_bytes": expert_bytes,
             "base_nonrouted_active_weight_bytes": base, "active_experts_per_layer": active,
             "active_experts_min": min(active), "active_experts_max": max(active),
             "active_weight_bytes_total": total, "active_weight_bytes_per_layer_mean": total / moe_layers,
-            "weight_scope": f"{moe_layers} MoE layers, embedding and lm-head excluded"}
+            "active_routed_weight_bytes": total - base,
+            "weight_scope": f"{moe_layers} routed layers plus the fixed nonrouted model weights including LM head, excluding embedding"}
 
 
 def _make_spec(scenario: RoutingScenario, logical: tuple[int, ...], execution: tuple[int, ...],
@@ -354,5 +355,6 @@ def build_routing_stats_rows(result: dict[str, object]):
                                batch=len(scenario["batch_seq_lens"]), sequence=scenario["batch_seq_lens"][0],
                                past=scenario["past"], layer=layer, layer_type="moe", top_k=topology.top_k,
                                histogram=tuple(summary["execution_histogram"]),
+                               token_experts=tuple(tuple(ids) for ids in summary["execution_by_token"]),
                                e_score_correction_bias=(0.0,) * topology.experts))
     return RoutingDataset(tuple(rows))

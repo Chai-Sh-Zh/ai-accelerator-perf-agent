@@ -7,7 +7,7 @@ Deterministic-first, physics-anchored performance modeling and calibration syste
 The repository began with the deterministic Level 1 core and the MiniCPM5
 analytical vertical slice. M2 scan/DES and M3 calibration, serving, model
 ingestion, route capture, and bounded compiler-descriptor ingestion have since
-been added in the current workspace. The evidence, finite scope, and external
+been added to this repository. The evidence, finite scope and external
 hardware acceptance gaps are recorded in
 [docs/implementation-status.md](docs/implementation-status.md).
 
@@ -25,8 +25,16 @@ hardware acceptance gaps are recorded in
   supported local HF/ONNX metadata with perf-agent ingest-model. See
   [docs/M3_SERVING_MODEL_INGEST.md](docs/M3_SERVING_MODEL_INGEST.md).
 - Import the supported pinned compiler command-stream slice with
-  perf-agent import-descriptors. It returns a partial mapping plan. See
+  perf-agent import-descriptors. An explicit WorkloadIR can bind supported
+  single-slice BF16 graph edges and generate schema-validated MappingIR.
+  The mapping remains partial. See
   [docs/compiler_descriptor.md](docs/compiler_descriptor.md).
+- Apply approved Tier 1 calibration to run, routing predictions and the fixed
+  sweep, with hardware identity and cache-regime checks. Independent process
+  replay accepts explicit routing, calibration and model inputs. The MiniCPM5
+  audit harness can replay all 264 cases and verify saved reports. See
+  [docs/calibration.md](docs/calibration.md) and
+  [docs/replay-audit.md](docs/replay-audit.md).
 
 Predictions remain scenario/extrapolated until independent RTL or silicon
 measurements validate the relevant workloads. Synthetic routing and Tier 0

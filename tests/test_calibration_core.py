@@ -26,6 +26,7 @@ from perf_agent.cli import main as cli_main
 from perf_agent.ir.base import RunMode, sha256_obj
 from perf_agent.ir.workload import make_q_gate_proj_workload
 from perf_agent.orchestrator.missing_params import evaluate_planning_parameters
+from perf_agent.replay import audit_replays
 
 
 def _checks() -> tuple[dict, ...]:
@@ -266,6 +267,88 @@ class CalibrationCoreTests(unittest.TestCase):
             raw = CalibrationStore(upper_store).load(payload["version"])
             self.assertEqual(raw.traces[0].cycles, 1100.0)
             self.assertAlmostEqual(raw.fits[0].baseline_validation.mape_pct, 100 / 11)
+
+    def test_replay_uses_explicit_tier1_record_and_rechecks_scope(self) -> None:
+        traces = tuple(_trace("tae_startup", split, measured=48, predicted=64)
+                       for split in ("train", "validation"))
+        record = approve(fit_calibration(traces, self.hw), hw=self.hw, checks=_checks(), reviewer="reviewer")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "original store"
+            version = CalibrationStore(store).save(record)
+            bundle = root / "delivery"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main([
+                    "run", "--seq-len=1", "--out-dir", str(bundle), "--store-root", str(root / "runs"),
+                    "--calibration-store", str(store), f"--calibration-version={version}",
+                    "--cache-state", "cold", "--sw-revision", "compiler-sha",
+                ]), 0)
+            moved = store.rename(root / "archived")
+            capture = moved / f"{version}.json"
+            manifest = bundle / "run_manifest.json"
+            report = root / "audit.json"
+            original = {p.name: p.read_bytes() for p in moved.iterdir()}
+            with self.assertRaisesRegex(ValueError, "--calibration-record"):
+                audit_replays(manifest, report)
+            with self.assertRaisesRegex(ValueError, "input delivery artifact"):
+                audit_replays(manifest, capture, calibration_record=capture)
+            changed = root / "changed.json"
+            payload = json.loads(capture.read_bytes())
+            payload["record"]["approved_by"] = "changed"
+            changed.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "record hash mismatch"):
+                audit_replays(manifest, report, calibration_record=changed)
+            audited = audit_replays(manifest, report, calibration_record=capture)
+            self.assertEqual(audited["status"], "passed", audited["failures"])
+            self.assertEqual(audited["scope"]["calibration_version"], version)
+            self.assertEqual(len(audited["replays"]), 5)
+            source = manifest.read_text()
+            for old, new, reason in (("cold", "hot", "cache regime"),
+                                     ("compiler-sha", "different", "software revision")):
+                with self.subTest(scope=old):
+                    manifest.write_text(source.replace(old, new))
+                    audit = audit_replays(manifest, report, calibration_record=capture)
+                    self.assertEqual(audit["status"], "failed")
+                    self.assertIn(reason, audit["failures"][0])
+            self.assertFalse(store.exists())
+            self.assertEqual(original, {p.name: p.read_bytes() for p in moved.iterdir()})
+
+    def test_sweep_applies_approved_parameters_before_cache_lookup(self) -> None:
+        traces = tuple(_trace("tae_startup", split, measured=48, predicted=64)
+                       for split in ("train", "validation"))
+        record = approve(fit_calibration(traces, self.hw), hw=self.hw, checks=_checks(), reviewer="reviewer")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "records"
+            version = CalibrationStore(store).save(record)
+            options = ["--calibration-store", str(store), "--calibration-version", version,
+                       "--sw-revision", "compiler-sha", "--cache-state", "cold"]
+
+            def sweep(name, *extra):
+                out = root / name
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["sweep", "--out-dir", str(out),
+                                               "--cache-root", str(root / "cache"), *extra]), 0)
+                return json.loads((out / "scan_metadata.json").read_bytes())
+
+            baseline = sweep("baseline")
+            cold = sweep("first", *options)
+            warm = sweep("second", *options)
+            self.assertEqual(cold["points"], 56)
+            self.assertNotEqual(baseline["cache_key"], cold["cache_key"])
+            self.assertFalse(cold["cache_hit"])
+            self.assertTrue(warm["cache_hit"])
+            self.assertEqual(cold["calibration"], {"version": version, "sw_revision": "compiler-sha",
+                                                   "cache_state": "cold", "coverage_tag": "extrapolated"})
+            self.assertIn(version, (root / "second" / "analysis.html").read_text())
+            for filename in ("scan.json", "analysis.html"):
+                self.assertEqual((root / "first" / filename).read_bytes(), (root / "second" / filename).read_bytes())
+            before, after = (json.loads((root / name / "scan.json").read_bytes()) for name in ("baseline", "first"))
+            self.assertEqual([r["bound_cycles"] for r in before], [r["bound_cycles"] for r in after])
+            self.assertNotEqual([r["prediction_cycles"] for r in before], [r["prediction_cycles"] for r in after])
+            with self.assertRaisesRegex(ValueError, "cache regime"):
+                sweep("mismatch", *options[:-1], "hot")
+            self.assertFalse((root / "mismatch").exists())
 
     def test_cli_run_loads_parameters_changes_cycles_and_preserves_configured_spec(self) -> None:
         traces = tuple(_trace("tae_startup", split, measured=48, predicted=64)

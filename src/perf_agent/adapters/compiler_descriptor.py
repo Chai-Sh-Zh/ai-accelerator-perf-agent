@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from perf_agent.adapters.hw_cfg_adapter import HwCfgAdapterError, parse_hw_cfg_directory
-from perf_agent.ir.base import HW_CFG_PINNED_COMMIT_SHA, sha256_bytes
+from perf_agent.ir.base import (
+    HW_CFG_PINNED_COMMIT_SHA,
+    EngineType,
+    MemorySpace,
+    sha256_bytes,
+    to_serializable,
+)
+from perf_agent.ir.mapping import MappingIR, MemoryAccessDescriptor, OperatorMapping, SchedulingConfig
+from perf_agent.ir.schema_validator import load_ir_schema, validate_against_schema
 
 COMPILER_COMMIT = "67197e4125a8fa0e7173502f6d90f235c7ae9150"
 _HW_FILES = (
@@ -444,8 +452,148 @@ def _manifest_path(root: Path, value: Any, label: str) -> Path:
     return path
 
 
+def _validated_workload(data: bytes) -> dict[str, Any]:
+    try:
+        workload = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid WorkloadIR JSON: {exc}") from exc
+    schema = load_ir_schema("workload_ir")
+    # The schema also accepts series and missing-input placeholders. Require a concrete graph here.
+    errors = validate_against_schema(workload, {**schema, "$ref": "#/$defs/WorkloadIRDocument"})
+    if errors:
+        raise ValueError(f"Invalid WorkloadIR schema: {errors[0]}")
+    _check(workload["batch_size"] == 1 and workload["moe_spec"] is None,
+           "Only dense batch-1 WorkloadIR graphs are supported")
+    return workload
+
+
+def _operator_mapping(op: dict[str, Any], plan: dict[str, Any]) -> OperatorMapping:
+    """Bind one TAE GEMM to the exact descriptor, without default tiling or implicit repeats."""
+    op_id = op["op_id"]
+    tile = plan["tile"]
+    dims = tile["geometry"]
+    _check(tile["slice"] == 0 and tile["precision"] == "BF16" and tile["transpose_rhs"]
+           and tile["operator"] == "MatMul" and not tile["mdma_broadcast"] and not tile["mdma_bwp_en"],
+           f"Unsupported descriptor layout for {op_id}")
+    _check(op["op_type"] in {"linear", "matmul"} and op["is_mac_op"] and op["engine_hint"] == "TAE"
+           and op["quant_format"] == "W16A16" and op["act_bytes_per_elem"] == op["out_bytes_per_elem"] == 2
+           and not op["vector_elements"] and not op["vae_operator_mode"] and not op["uses_tbd_engine"]
+           and not op["tbd_item_ids"] and op["cold_fetch_reason"] != "indirect_deref_cold_fetch",
+           f"Unsupported workload semantics for {op_id}, expected dense BF16 TAE linear or matmul")
+    _check((op["m_tokens"], op["n_dim"], op["k_dim"], 1) == (dims["M"], dims["N"], dims["K"], dims["batch"]),
+           f"WorkloadIR shape mismatch for {op_id}, one tile must cover M/N/K exactly")
+    _check(op["param_count"] in (None, dims["K"] * dims["N"]), f"WorkloadIR param_count differs from K*N for {op_id}")
+    _check(op["inner_dim_bytes_override"] in (None, dims["K"] * 2),
+           f"Unsupported WorkloadIR inner dimension for {op_id}")
+    lhs, rhs = tile["transfers"]
+    buffers = [lhs["src"], rhs["src"], tile["output"]]
+    _check([op["base_addr_act"], op["base_addr_wgt"], op["base_addr_out"]] == [buf["base"] for buf in buffers],
+           f"WorkloadIR L1 buffer addresses disagree with descriptors for {op_id}")
+    intervals = sorted((buf["base"], buf["base"] + buf["allocation_bytes"]) for buf in buffers)
+    _check(all(end <= start for (_, end), (start, _) in zip(intervals[:-1], intervals[1:], strict=True)),
+           f"Unsupported overlapping L1 allocations for {op_id}")
+    act, wgt = lhs["dst"], rhs["dst"]
+    _check(act["offset_bytes"] + act["allocation_bytes"] == wgt["offset_bytes"],
+           f"MappingIR requires a contiguous L0 allocation for {op_id}")
+
+    accesses: list[MemoryAccessDescriptor] = []
+    ddr = plan["ddr_schedule"]
+    for engine, transfers in ((EngineType.LDMA0, ddr["transfers"] if ddr else ()),
+                              (EngineType.MDMA0, tile["transfers"])):
+        for transfer in transfers:
+            role = {"lhs": "Act", "rhs": "Wgt", "out": "Out"}[transfer["role"]]
+            for side, direction in (("src", "read"), ("dst", "write")):
+                space = MemorySpace(transfer[side]["space"])
+                accesses.append(MemoryAccessDescriptor(engine, space, direction, role))
+    accesses.extend(MemoryAccessDescriptor(EngineType.TAE, MemorySpace.L0, "read", role) for role in ("Act", "Wgt"))
+    accesses.append(MemoryAccessDescriptor(EngineType.TAE, MemorySpace.L1, "write", "Out"))
+    return OperatorMapping(
+        op_id=op_id, assigned_engine=EngineType.TAE, l1_tile_n=dims["N"], l0_tile_n=dims["N"],
+        s_tile=dims["M"], k_tile=dims["K"], l0_alloc_offset_bytes=act["offset_bytes"],
+        l0_alloc_size_bytes=act["allocation_bytes"] + wgt["allocation_bytes"],
+        mdma_engine=EngineType.MDMA0, mdma_broadcast=False, mdma_bwp_en=False,
+        scheduling=SchedulingConfig(esu_counters_used=len(ddr["required_zero_counters"]) if ddr else 1),
+        explicit_accesses=tuple(accesses))
+
+
+def _check_graph_edges(workload: dict[str, Any], plans: dict[str, dict[str, Any]],
+                       edges: list[dict[str, Any]]) -> None:
+    """One tensor can fan out, but every consumer has exactly one activation port."""
+    workload_edges = workload["edges"]
+    edge_ids = {edge["edge_id"] for edge in workload_edges}
+    _check(len(edge_ids) == len(workload_edges) and all(name.strip() for name in edge_ids),
+           "WorkloadIR has duplicate or empty edge IDs")
+    _check(all(edge["src_op"] in plans and edge["dst_op"] in plans for edge in workload_edges),
+           "WorkloadIR edge references an operator outside the bound graph")
+    expected = {(e["producer"], e["consumer"], e.get("tensor_id")) for e in edges}
+    actual = {(e["src_op"], e["dst_op"], e["tensor_id"]) for e in workload_edges}
+    _check(len(actual) == len(workload_edges) and actual == expected,
+           "WorkloadIR edges do not exactly match graph manifest producer/consumer/tensor IDs")
+    order = {op["op_id"]: index for index, op in enumerate(workload["operators"])}
+    consumed: set[str] = set()
+    outputs: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for edge in workload_edges:
+        src, dst, tensor = edge["src_op"], edge["dst_op"], edge["tensor_id"]
+        label = f"WorkloadIR edge {edge['edge_id']}"
+        _check(order[src] < order[dst], f"{label} violates topological order")
+        _check(dst not in consumed, f"{label} supplies multiple inputs to a single GEMM activation")
+        consumed.add(dst)
+        _check(outputs.setdefault(src, tensor) == tensor and sources.setdefault(tensor, src) == src,
+               f"{label} has ambiguous output tensor identity")
+        _check(not edge["requires_multi_pass_reduction"] and not edge["reduction_row_bytes"]
+               and not edge.get("ldma_staging_tile_bytes"), f"{label} requires unsupported reduction or staging")
+        producer, consumer = plans[src], plans[dst]
+        output = producer["tile"]["output"]
+        lhs = consumer["tile"]["transfers"][0]
+        _check(output["shape"] == lhs["shape"] and edge["logical_bytes"] == output["payload_bytes"]
+               == lhs["src"]["payload_bytes"], f"{label} shape/byte mismatch")
+        store, load = producer["ddr_schedule"], consumer["ddr_schedule"]
+        _check(bool(store) == bool(load), f"{label} crosses unsupported L1/DDR pipeline modes")
+        if store:
+            _check(edge["residency_state"] == "materialized_ddr", f"{label} requires materialized_ddr")
+            out_buf, in_buf = store["transfers"][-1]["dst"], load["transfers"][0]["src"]
+            address = "encoded_base"
+        else:
+            _check(edge["residency_state"] == "resident_l1", f"{label} requires resident_l1")
+            out_buf, in_buf = output, lhs["src"]
+            address = "base"
+        _check(out_buf[address] == in_buf[address] and out_buf["payload_bytes"] == in_buf["payload_bytes"],
+               f"{label} buffer endpoints differ, no copy descriptor is available")
+        # A later writer can invalidate a previously matched endpoint before the consumer reads it.
+        start = out_buf[address]
+        end = start + out_buf["payload_bytes"]
+        for op in workload["operators"][order[src] + 1:order[dst]]:
+            plan = plans[op["op_id"]]
+            writes = [plan["tile"]["output"]]
+            if plan["ddr_schedule"]:
+                writes.extend(t["dst"] for t in plan["ddr_schedule"]["transfers"])
+            for buf in writes:
+                if buf["space"] == out_buf["space"]:
+                    _check(buf[address] >= end or buf[address] + buf["payload_bytes"] <= start,
+                           f"{label} is overwritten by {op['op_id']} before consumption")
+
+
+def _bound_mapping_ir(workload: dict[str, Any], plans: list[dict[str, Any]], edges: list[dict[str, Any]],
+                      graph_id: str, expected_slices: list[int] | None) -> MappingIR:
+    _check(expected_slices in (None, [0]), "MappingIR covers only the encoded slice 0")
+    ids = [op["op_id"] for op in workload["operators"]]
+    by_id = {plan["manifest_op_id"]: plan for plan in plans}
+    _check(len(ids) == len(set(ids)), "WorkloadIR has duplicate operator IDs")
+    _check(set(ids) == set(by_id), "WorkloadIR operator IDs do not exactly match graph manifest operators")
+    _check(ids == list(by_id), "WorkloadIR and manifest operator order differ")
+    mappings = tuple(_operator_mapping(op, by_id[op["op_id"]]) for op in workload["operators"])
+    _check(all(mapping.s_tile == workload["seq_len"] for mapping in mappings),
+           "WorkloadIR seq_len must equal each batch-1 GEMM tile M")
+    _check(workload["expected_total_params"] == sum(op["k_dim"] * op["n_dim"] for op in workload["operators"]),
+           "WorkloadIR expected_total_params differs from the sum of K*N")
+    _check_graph_edges(workload, by_id, edges)
+    return MappingIR(mapping_id=f"compiler_slice0_{graph_id}", operator_mappings=mappings)
+
+
 def import_graph_descriptors(manifest: bytes, *, manifest_dir: Path, hw_cfg_dir: Path,
-                             hw_cfg_commit: str, compiler_dir: Path | None = None) -> dict[str, Any]:
+                             hw_cfg_commit: str, compiler_dir: Path | None = None,
+                             workload_json: bytes | None = None) -> dict[str, Any]:
     """Import multiple pinned streams and aggregate them into an evidence-backed graph manifest.
 
     A manifest binds each operator to a stream SHA and optional context assertion. It does
@@ -539,10 +687,26 @@ def import_graph_descriptors(manifest: bytes, *, manifest_dir: Path, hw_cfg_dir:
     if expected_slices is not None:
         _check(set(observed_slices).issubset(expected_slices), "expected_active_slices excludes a decoded slice")
     missing = [
-        "Outer graph tiling and operator-to-tensor shape binding are not encoded in command streams",
+        "WorkloadIR shape and graph edge bindings are absent unless an explicit workload file is supplied",
         "Global four-slice placement and inter-operator scheduling require compiler graph evidence",
         "Runtime ESU initialization and retirement require an independent runtime trace",
     ]
+    mapping_ir = workload = None
+    workload_binding: dict[str, Any] = {"provided": workload_json is not None, "verified": False}
+    if workload_json is not None:
+        workload = _validated_workload(workload_json)
+        mapping_ir = to_serializable(_bound_mapping_ir(workload, plans, edges, payload["graph_id"], expected_slices))
+        errors = validate_against_schema(mapping_ir, load_ir_schema("mapping_ir"))
+        if errors:
+            raise ValueError(f"Generated MappingIR schema failure: {errors[0]}")
+        workload_binding.update(verified=True, workload_id=workload["workload_id"],
+                                workload_sha256=sha256_bytes(workload_json), operator_coverage=len(plans),
+                                edge_coverage=len(edges), exact_single_tile_shape_match=True)
+        missing = [
+            "Each stream encodes one slice-0 tile. Production four-slice assignment is not represented",
+            "Inter-stream sequencing, runtime ESU initialization and retirement require an independent trace",
+            "Descriptor decoding does not verify hardware execution or measured performance",
+        ]
     return {
         "schema_version": "compiler_graph_mapping_plan.v1",
         "result_verdict": "PARTIAL",
@@ -554,11 +718,28 @@ def import_graph_descriptors(manifest: bytes, *, manifest_dir: Path, hw_cfg_dir:
                   "global_slice_placement_verified": False},
         "operators": plans,
         "edges": edges,
+        "workload_binding": workload_binding,
+        "workload_ir": workload,
+        "mapping_ir": mapping_ir,
+        "mapping_ir_scope": {"represented_stream_slices": observed_slices,
+                             "production_required_slices": [0, 1, 2, 3],
+                             "production_four_slice_coverage_verified": False,
+                             "assumptions": ([
+                                 "W16A16 inputs use BF16 and weights are stored as [N,K]",
+                                 "Streams execute serially with external inputs ready and counters reset between streams",
+                                 "MappingIR solver flags use analytical defaults without auto-retile",
+                             ] + (["LDMA streams share a stable zero DDR region register"]
+                                  if any(plan["ddr_schedule"] for plan in plans) else []))
+                             if mapping_ir else []},
         "coverage": {"operator_count": len(plans), "edge_count": len(edges),
                      "all_stream_hashes_verified": True,
                      "all_operator_streams_decoded": True,
                      "global_slice_placement_verified": False,
+                     # This importer generates and schema-validates a sidecar MappingIR.
+                     # It cannot verify production placement or execution from descriptor bytes.
+                     "mapping_ir_generated": mapping_ir is not None,
                      "mapping_ir_verified": False,
+                     "mapping_ir_schema_validated": mapping_ir is not None,
                      "runtime_trace_verified": False},
         "stream_sha256": stream_hashes,
         "missing_for_complete_mapping_ir": missing,

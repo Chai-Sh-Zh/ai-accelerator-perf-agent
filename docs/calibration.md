@@ -69,7 +69,7 @@ workload_family is a collector-defined regime. Distinguish precision, shape dime
 
 ## Apply Tier 1
 
-The `run` and `routing-stats` commands accept the following four options as a set.
+The `run`, `routing-stats` and `sweep` commands accept the following four options as a set.
 
 ```sh
 perf-agent run --workload q_gate_proj --mode scenario --out-dir run-output \
@@ -80,3 +80,34 @@ perf-agent run --workload q_gate_proj --mode scenario --out-dir run-output \
 The record must be approved and Tier 1 only, match the current `hw_cfg` and device clock, have one matching cache regime and software revision, and reproduce its fit. The effective track can supply L1 efficiency, DDR bandwidth and outstanding depth, TAE-to-VAE FIFO bandwidth, DDR latency, and independently measured TAE/DVE/VAE startup delays. Families without data retain configured or Tier B defaults. Calibration does not change theoretical peaks or `configured_spec`. Coverage is `extrapolated` until validation coverage is applied to the prediction workload.
 
 Routing captures are separate evidence. `routing-stats --predict` records its selected sample, split, and scenario overrides in `routing_result.json` and a replay command in the prediction manifest.
+
+```sh
+perf-agent sweep --out-dir sweep-output \
+  --calibration-store calibration-store --calibration-version FULL_SHA256 \
+  --cache-state cold --sw-revision compiler-sha
+```
+
+Sweep calibration is validated and applied before cache lookup. The cache key
+includes effective parameters, and scan metadata and offline HTML record the
+approved version and application scope. Calibrated prediction cycles may change.
+Physical lower bounds retain their configured theoretical basis. A synthetic
+approved-record fixture verifies all 56 points, cache separation, repeated cache
+hits and rejection of mismatched cache regimes. This verifies integration only.
+
+## Provenance and independent replay
+
+The calibration CLI parses JSON, CSV and optional Parquet from the byte snapshot
+used for its raw input SHA-256. Its JSON output includes `input_sha256` and
+`dataset_sha256`. The optional `--expected-input-sha256` rejects changed files
+before fitting or publication. Equivalent encodings of the same sorted traces
+retain the same dataset digest and immutable calibration version. Raw-file
+digests can differ between encodings. Existing stored versions remain compatible.
+Retain the CLI output with collection evidence. A digest identifies supplied
+data and cannot authenticate its physical source.
+
+For `run` and `routing-stats` prediction bundles, the independent process auditor
+accepts `--calibration-record` with the exact approved Tier 1 record. Each worker
+reconstructs a separate temporary store. Hardware identity, record digest, cache
+state, software revision and the read-only configured-spec hash must match.
+Captured and theoretical routing predictions can both be audited. See the
+[replay guide](replay-audit.md) for required explicit input paths.

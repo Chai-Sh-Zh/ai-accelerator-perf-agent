@@ -8,7 +8,7 @@ measurements.
 
 ## Example
 
-    perf-agent routing-scenarios --out-dir out/routing --batch-seq-lens 128,64,32 --ragged-batching-mode packed
+    perf-agent routing-scenarios --out-dir out/routing --batch-seq-lens 128,64,32 --ragged-batching-mode packed \
     --distribution zipf --zipf-exponent 1.2 --seed 7 --moe-capacity-factor 1.1 --overflow-policy reroute
 
 batch-seq-lens gives valid rows. Packed mode processes their sum, while padded
@@ -44,13 +44,16 @@ rounded independently to num_slices * m_align_slice using the pinned hardware
 profile. Input padding and expert alignment waste are separate values.
 
 Active routed weight bytes use the topology's W4A16 G128 scale accounting. The
-scope is 27 MoE layers and excludes embedding and language-head weights. This
-is an active-weight shape estimate and does not assert measured cache or DDR
-traffic.
+field `active_routed_weight_bytes` covers routed experts across 27 MoE layers.
+`active_weight_bytes_total` also includes fixed non-routed weights and the LM
+head, while excluding embedding. These are active-weight shape estimates and
+do not assert measured cache or DDR traffic.
 
 ## Optional routing-stats export
 
-The export option requires exactly 27 layers, equal sequence lengths, and zero
+The `--export-routing-stats` option requires 27 layers, equal sequence lengths and zero
 dropped assignments. It writes routing_dataset.json with source=synthetic,
-split=test, and zero correction bias. Other scenarios remain valid analyses but
-are rejected for export with an explicit diagnostic.
+split=test, zero correction bias and the actual per-token expert choices after
+any deterministic rerouting. Reimport verifies choices against histograms.
+Other scenarios remain valid analyses but are rejected for export with an
+explicit diagnostic.

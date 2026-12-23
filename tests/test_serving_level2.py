@@ -17,6 +17,7 @@ from perf_agent.ir.base import canonical_json, sha256_bytes
 from perf_agent.reporting.serving import serving_reports
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/serving_scenario.json"
+SAMPLED_EXAMPLE = Path(__file__).resolve().parents[1] / "examples/serving_distribution.json"
 
 
 class TestServingLevel2(unittest.TestCase):
@@ -120,6 +121,26 @@ class TestServingLevel2(unittest.TestCase):
             manifest = json.loads((root / "out" / "evidence_manifest.json").read_text())
             self.assertGreater(len(manifest["records"]), 12)
             self.assertTrue(all(record["coverage_tag"] == "extrapolated" for record in manifest["records"]))
+
+    def test_distribution_example_runs_through_main_cli_and_exports_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            completed = subprocess.run(
+                [sys.executable, "-m", "perf_agent", "serve",
+                 "--input", str(SAMPLED_EXAMPLE), "--out-dir", str(root / "out")],
+                capture_output=True, text=True, check=True,
+            )
+            response = json.loads(completed.stdout)
+            self.assertEqual(response["verdict"], "COMPLETE")
+            result = json.loads((root / "out" / "serving_result.json").read_text())
+            trace = json.loads((root / "out" / "serving_trace.json").read_text())
+            self.assertEqual(result["summary"]["request_count"], 4)
+            self.assertEqual(result["summary"]["prefix_hit_tokens"], 8)
+            self.assertEqual(len(trace["arrivals"]), 4)
+            self.assertNotIn("arrival_distribution", trace)
+            manifest = json.loads((root / "out" / "artifact_manifest.json").read_text())
+            for name, checksum in manifest.items():
+                self.assertEqual(sha256_bytes((root / "out" / name).read_bytes()), checksum)
 
     def test_sampled_trace_and_replay_artifact(self):
         payload = json.loads(EXAMPLE.read_text())

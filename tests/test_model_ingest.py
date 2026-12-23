@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from perf_agent.adapters.model_ingest import (
     onnx_linear_workload,
 )
 from perf_agent.ir.base import canonical_json, sha256_bytes
+from perf_agent.replay import audit_replays
 
 try:
     import onnx
@@ -125,6 +127,46 @@ class TestModelIngest(unittest.TestCase):
             hashes.append(manifest["artifact_sha256"])
         self.assertTrue(all(digest == hashes[0] for digest in hashes))
 
+    def test_auditor_replays_hf_bundle_from_explicit_snapshot(self):
+        from perf_agent.cli import main as cli_main
+
+        output = io.StringIO()
+        bundle = self.root / "bundle"
+        with redirect_stdout(output):
+            self.assertEqual(cli_main(["ingest-model", "--format", "hf", "--input", str(self.root),
+                                       "--out-dir", str(bundle), "--lower", "--predict",
+                                       "--weight", "proj.weight", "--tokens", "16"]), 0)
+        report_path = self.root / "audit.json"
+        audit = audit_replays(bundle / "prediction" / "run_manifest.json", report_path,
+                              runs=5, model_input=self.root)
+        self.assertEqual(audit["status"], "passed", audit["failures"])
+        self.assertEqual(len(audit["replays"]), 5)
+        with self.assertRaisesRegex(ValueError, "explicitly"):
+            audit_replays(bundle / "prediction" / "run_manifest.json", report_path, runs=5)
+        manifest = bundle / "prediction" / "run_manifest.json"
+        for name in ("config.json", "model.safetensors.index.json", "model.safetensors"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "input delivery artifact"):
+                audit_replays(manifest, self.root / name, model_input=self.root)
+        _write_shard(self.root / "model.safetensors", "proj.weight", n=128)
+        with self.assertRaisesRegex(ValueError, "metadata_hash"):
+            audit_replays(manifest, report_path, model_input=self.root)
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_auditor_replays_onnx_bundle_after_relocation(self):
+        path = self._onnx("rows")
+        self.assertEqual(self._cli("onnx", path, "--lower", "--predict", "--dim", "rows=16"), 0)
+        manifest = self.out / "prediction" / "run_manifest.json"
+        path = path.rename(self.root / "moved model.onnx")
+        report = self.root / "audit.json"
+        with self.assertRaisesRegex(ValueError, "input delivery artifact"):
+            audit_replays(manifest, path, model_input=path)
+        audit = audit_replays(manifest, report, model_input=path)
+        self.assertEqual(audit["status"], "passed", audit["failures"])
+        self.assertEqual(len(audit["replays"]), 5)
+        path.write_bytes(path.read_bytes() + b"different")
+        with self.assertRaisesRegex(ValueError, "config_hash"):
+            audit_replays(manifest, report, model_input=path)
+
     def _onnx(self, rows):
         helper = onnx.helper
         shape = [rows, 32]
@@ -179,6 +221,104 @@ class TestModelIngest(unittest.TestCase):
         self.assertEqual(workload.seq_len, 8)
         self.assertEqual(len(workload.edges), 3)
         self.assertEqual(self._cli("onnx", path, "--lower", "--dim", "S=8"), 0)
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_same_shape_activation_add_remains_supported(self):
+        helper = onnx.helper
+        x = helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT16, [2, 3, 32])
+        y = helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT16, [2, 3, 32])
+        weight = helper.make_tensor("w", onnx.TensorProto.FLOAT16, [32, 32], [0] * 1024)
+        nodes = [helper.make_node("MatMul", ["x", "w"], ["z"]),
+                 helper.make_node("Sigmoid", ["z"], ["g"]),
+                 helper.make_node("Add", ["z", "g"], ["y"])]
+        path = self.root / "activation-add.onnx"
+        graph = helper.make_graph(nodes, "activation_add", [x], [y], [weight])
+        onnx.save_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+        workload = onnx_linear_workload(inspect_onnx(path))
+        self.assertEqual([op.op_type for op in workload.operators], ["linear", "sigmoid", "add"])
+        self.assertEqual(workload.parsed_total_params(), 1024)
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_rank3_shared_weight_bias_broadcast_and_prediction(self):
+        helper = onnx.helper
+        x = helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT16, [2, 3, 32])
+        y = helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT16, [2, 3, 32])
+        weight = helper.make_tensor("w", onnx.TensorProto.FLOAT16, [32, 32], [0] * 1024)
+        bias = helper.make_tensor("bias", onnx.TensorProto.FLOAT16, [1, 32], [0] * 32)
+        nodes = [helper.make_node("MatMul", ["x", "w"], ["z"]),
+                 helper.make_node("Add", ["z", "bias"], ["biased"]),
+                 helper.make_node("Sigmoid", ["biased"], ["g"]),
+                 helper.make_node("Mul", ["g", "biased"], ["y"])]
+        path = self.root / "batched.onnx"
+        graph = helper.make_graph(nodes, "batched", [x], [y], [weight, bias])
+        onnx.save_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+
+        inventory = inspect_onnx(path)
+        workload = onnx_linear_workload(inventory)
+        self.assertEqual((workload.batch_size, workload.seq_len), (2, 3))
+        self.assertEqual(workload.operators[0].m_tokens, 6)
+        self.assertEqual(workload.operators[1].param_count, 32)
+        self.assertEqual(workload.expected_total_params, 1056)
+        self.assertEqual(workload.parsed_total_params(), 1056)
+        self.assertEqual([op.op_type for op in workload.operators], ["linear", "add", "sigmoid", "mul"])
+        self.assertEqual(len(workload.edges), 4)
+        self.assertEqual(self._cli("onnx", path, "--lower", "--predict",
+                                   "--vae-elem-per-cycle-per-slice", "32"), 0)
+        self._verify_prediction()
+        prediction = json.loads((self.out / "prediction.json").read_text())
+        add_result = next(op for op in prediction["operator_results"] if op["op_id"] == inventory["nodes"][1]["node_id"])
+        self.assertEqual(add_result["ddr_read_bytes"], 7 * 32 * 2)
+        self.assertEqual(add_result["traffic_ledger"]["l1_logical_bytes"]["Wgt"], 32 * 2)
+        for bias_shape in ([32], [1, 1, 32]):
+            alternate = self.root / f"bias-{len(bias_shape)}.onnx"
+            bias = helper.make_tensor("bias", onnx.TensorProto.FLOAT16, bias_shape, [0] * 32)
+            graph = helper.make_graph(nodes, "batched_alternate_bias", [x], [y], [weight, bias])
+            onnx.save_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), alternate)
+            self.assertEqual(onnx_linear_workload(inspect_onnx(alternate)).parsed_total_params(), 1056)
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_rank3_bias_rejects_bad_broadcast_and_unaccounted_initializer(self):
+        helper = onnx.helper
+        x = helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT16, [2, 3, 32])
+        y = helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT16, [2, 3, 32])
+
+        def write(path, bias_shape, include_unused=False):
+            weight = helper.make_tensor("w", onnx.TensorProto.FLOAT16, [32, 32], [0] * 1024)
+            bias = helper.make_tensor("bias", onnx.TensorProto.FLOAT16, bias_shape,
+                                      [0] * (math.prod(bias_shape) if bias_shape else 1))
+            initializers = [weight, bias]
+            if include_unused:
+                initializers.append(helper.make_tensor("unused", onnx.TensorProto.FLOAT16, [2], [0, 0]))
+            graph = helper.make_graph([helper.make_node("MatMul", ["x", "w"], ["z"]),
+                                       helper.make_node("Add", ["z", "bias"], ["y"])],
+                                      "bad_bias", [x], [y], initializers)
+            onnx.save_model(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), path)
+
+        bad_broadcast = self.root / "bad-broadcast.onnx"
+        write(bad_broadcast, [1, 3, 32])
+        with self.assertRaisesRegex(ValueError, "broadcast"):
+            onnx_linear_workload(inspect_onnx(bad_broadcast))
+        unused = self.root / "unused-weight.onnx"
+        write(unused, [32], include_unused=True)
+        with self.assertRaisesRegex(ValueError, "unaccounted"):
+            onnx_linear_workload(inspect_onnx(unused))
+
+    def test_hf_mlp_prefix_rejects_dim_option(self):
+        self.assertEqual(self._cli("hf", self.root, "--hf-mlp-prefix", "model.layers.0.mlp",
+                                   "--tokens", "2", "--dim", "S=2", "--lower"), 2)
+        diagnostic = json.loads((self.out / "input_diagnostic.json").read_text())
+        self.assertIn("--dim is ONNX-specific", diagnostic["diagnostic"])
+
+    @unittest.skipUnless(onnx, "Optional onnx dependency")
+    def test_onnx_rejects_out_of_range_vae_rate(self):
+        path = self._onnx(16)
+        for rate in ("0", "65"):
+            with self.subTest(rate=rate):
+                self.assertEqual(self._cli("onnx", path, "--lower", "--predict",
+                                           "--vae-elem-per-cycle-per-slice", rate), 2)
+                diagnostic = json.loads((self.out / "input_diagnostic.json").read_text())
+                self.assertIn("--vae-elem-per-cycle-per-slice must be in [1,64]", diagnostic["diagnostic"])
+                self.assertFalse((self.out / "prediction").exists())
 
     def test_hf_swiglu_mlp_lowering(self):
         prefix = "model.layers.0.mlp"

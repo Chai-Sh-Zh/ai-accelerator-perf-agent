@@ -2,24 +2,34 @@
 
 ## Repository baseline and completion judgment
 
-The checked-out GitHub baseline is 847403a8613eacee817601b1f35210b10840e51f at origin/main. The tracked production tree contains the M1a/M1b deterministic core, NPU-A1 hardware adapter, MiniCPM5 graph, analytical lower bounds, nested-tile solver, legality/conservation gates, orchestration, reports and optional Tier 0 audit. The baseline did not contain the coarse DES/sensitivity sweep, calibration package, normalized route-capture adapter, serving Level 2 engine, model-ingest adapter, compiler-stream parser, or corresponding production CLI commands. It is therefore best described as a substantial M1 implementation with M2/M3 open.
+The comparison follows ai-accelerator-perf-agent-final-solution.md dated 2026-12-18, especially §§8.1–8.2.
 
-The workspace now implements the principal M2 and M3 software paths. Software-path completion is high across requested features, but complete acceptance of the entire solution is lower because the M3 compiler mapping is deliberately partial and independent hardware/production-route evidence is absent. Any one-number percentage would hide the distinction between software tooling and measured accuracy, so this report uses a milestone inventory.
+The requested /cursor store location was unavailable in this workspace. The comparison used the same-named local 2026-12-18 copy with SHA-256 `4eecf30be6e4b2ecdc42f270149cdfc0ce3e2db45af432a395762dfe45e3eb41`.
+
+M1a/M1b was delivered at 8a62c60e0192bad854bccc47b129e0208adc5905. M2/M3 tooling was added at 847403a8613eacee817601b1f35210b10840e51f. This follow-up began against GitHub main 8f2427862103b1953d45ed63e48d419cd991e044, which already contained DES, sweep, calibration, routing, serving, model ingestion and bounded compiler import.
+
+Phase 2 has its principal software paths and local functional and timing evidence. Its resource scheduling uses analytical operator durations and representative layer templates. Independent hardware validation of that approximation remains open. Phase 3 is partially complete. Calibration, routing, restricted compiler graph binding, bounded model ingestion and finite-trace serving work in software. Independent accuracy targets, production route replacement and full four-slice compiler integration remain open. The solution defines acceptance targets rather than feature weights, so this report gives verifiable milestone status without an arbitrary aggregate percentage.
 
 ## Milestone inventory
 
-| Area | GitHub baseline | Workspace implementation | Verification and scope |
+| Area | Present at 8f24278 | Follow-up implementation and evidence | Remaining acceptance boundary |
 |---|---|---|---|
-| M1a/M1b analytical core | Present | Preserved and extended for evidence-aware inputs and measured-effective parameters | Frozen hw_cfg and Tier 0 checks described below. Existing 264-case M1b model is still an analytical Level 1 projection. |
-| M2 sweep and DES | Core files absent | Fixed 56-point Prefill/Decode scan, task-level DES, cache integrity, JSON/Parquet output and offline report are implemented | Default scan has 46 COMPLETE points, nine DDR-capacity INVALID points and one context-window INVALID point. FSM fault suite covers 12 intended terminal cases. The timeline's system path uses compressed layer-shape scheduling. |
-| M3 trace calibration | Calibration and CLI absent | Trace normalization, immutable content-addressed records, train/validation grouping, eight-step residual records, Tier 1 fit/application and review gate are implemented | Unit and CLI fixtures use synthetic or test measurements. No independent RTL or silicon sample has been supplied, so nothing establishes Tier 1/3/4 accuracy thresholds in this checkout. Tier 3/4 adoption remains an explicit measured-data-dependent path. |
-| M3 route capture | Adapter absent | Validated 27-layer histograms, correction-bias summary, topology/data provenance, per-layer MoE lowering and grouped-GEMM padding are implemented. The routing-scenarios command generates deterministic balanced, Zipf, or Dirichlet shape scenarios with capacity/drop/reroute flow checks, packed-versus-padded accounting, alpha 1/2/3.5 sensitivity points and four-Slice alignment waste. | Synthetic end-to-end regression verifies differing per-layer padding and scenario conservation. No production routing dataset was present. Scenario rows and zero correction bias are analytical assumptions and cannot establish hardware behavior. The standard fixed sweep remains on its explicit theoretical routing assumptions. |
-| M3 compiler input | Parser absent | Pinned HSU stream import covers the captured BF16 single-slice L1 and DDR pipelines, with context binding, source SHA checks, LDMA/DDR transfer checks, malformed-input diagnostics and explicit runtime preconditions | Verdict remains PARTIAL because the stream does not carry complete graph binding, outer tiling or verified global four-slice placement and runtime ESU initialization. It is not an NPU measurement and does not synthesize a graph-complete MappingIR. |
-| M3 serving and model input | Absent | Finite-window Level 2 simulator supports seeded arrival generation, reusable prefixes, mixed decode/prefill batches, token budgets and queue/KV metrics. HF lowering supports an explicitly selected gate/up/SwiGLU/down block. ONNX lowering supports bound symbolic dimensions and a validated MatMul plus pointwise subset. | Admission, KV, batching, percentiles and model predictions refer to the supplied analytical scenario. General continuous batching and arbitrary Transformer lowering remain unsupported. |
-| M3 replay and audit | Absent | `perf_agent.replay` runs at least five fresh processes, validates all four core IR files, evidence/report hashes, node-to-result/evidence correspondence, coverage policy and tamper rejection | `prefill_fused` completed five independent replays with matching RunManifest and artifact hashes and 834 predicted operators. This is reproducibility evidence, not hardware accuracy evidence. |
-| General production readiness | Absent | Main CLI exposes sweep, calibrate, routing-stats, routing-scenarios, serve, ingest-model and import-descriptors. Bounded replay and compiler context paths are available. | No production arrival distribution, general Transformer lowering, complete compiler graph contract, independent accuracy record or real evaluation-set route capture is available here. |
+| M1a/M1b analytical core | Deterministic engine, MiniCPM5 graphs, conservation and Gate 1–4 | Preserved and extended for explicit channel-bias traffic accounting | The 264-case inventory remains analytical Level 1 evidence |
+| M2 DES, scan and reports | 56-point grid, task-level resource DES, memoization, all-segment Gantt, JSON/Parquet, cache and counters | Approved Tier 1 parameters now reach the sweep before cache lookup. Scope and version are shown in metadata and offline HTML. Cold/warm artifact identity and invariant physical bounds are regression-tested | Dense plus representative MoE ×27 and sequential chunk/step barriers remain explicit assumptions. No independent microarchitecture timing validation |
+| M2 state machine and Tier 1 readiness | Eight states, bounded retries, HITL input and trace adapters | Twelve deterministic acceptance paths cover all prescribed terminal outcomes | Frozen hardware TBD parameters still require the owners' specifications or independent measurements |
+| M3 trace calibration | Normalization, eight-step diagnosis, immutable versions, Tier 1 fits and Tier 3/4 correction-chain checks | The CLI verifies input bytes before fitting and reports both raw and normalized digests. Calibrated run and routing manifests replay from an explicitly supplied content-addressed record, copied into each process's isolated store | Tier 1 ≤2%, Tier 3 MAPE ≤10%, Tier 4 MAPE ≤15% have no independent validation dataset here |
+| M3 routing | Complete 27-layer histograms, bias, source/split provenance, per-layer grouped GEMM | Optional per-token top-k choices derive and cross-check histograms. Input bytes are hashed and parsed from one snapshot. Captured/theoretical full-graph DES, active routed weights and alignment waste are exported. Synthetic exports retain token choices | Real evaluation-set routes and bias are absent. Fixed 56-point grid keeps theoretical routing. The DES comparison uses analytical durations |
+| M3 compiler | Pinned BF16 single-slice L1/DDR stream import and context assertions | A manifest plus explicit WorkloadIR generates schema-validated WorkloadIR/MappingIR sidecars. Topology, exact edges, parameter closure, M/N/K, buffer addresses and payload bytes are checked. Twenty-five tests and 31 subtests passed | Always PARTIAL. Only slice 0, batch-1 BF16 MatMul graphs within the supported stream contract. Outer tiling, four-slice placement and runtime ESU evidence remain absent |
+| M3 serving and model input | Seeded finite-trace batching, queue/KV/prefix metrics, P95/P99, HF projection/SwiGLU and ONNX subset | ONNX adds shared-weight rank-3 MatMul and supported channel bias. Five-process auditor accepts explicit HF/ONNX inputs with matching hashes | Arbitrary Transformer/ONNX lowering, production arrivals and independent device timing remain open. HF metadata hashes exclude weight payloads |
+| M3 replay | Bounded q_gate_proj and named MiniCPM5 process replays | All 264 MiniCPM5 cases passed five processes each (1,320 runs). All seven artifacts and the RunManifest matched the corresponding source hashes. The separate q_gate_proj bundle passed five processes. Routing, calibration and model inputs have additional synthetic regressions | All 230,736 source operators in the frozen matrix were extrapolated. Hardware accuracy requires independent validation |
 
 ## Verification evidence
+
+### Integrated regression
+
+On 2026-12-23, the final integrated run used the pinned `ARCH_MODEL_DIR` and passed 234 tests and 275 subtests in 422.48 seconds. It deselected three long-running inventory tests in `tests/test_minicpm5.py`. Ruff, compileall and Git diff checks passed.
+
+The earlier full-suite process started before this follow-up was complete. It passed 211 tests and 245 subtests with three skips in 5,247.65 seconds. It included `test_delivery_determinism`, `test_inventory_forwards_loaded_hardware` and `test_cli_diagnostic_manifest_and_layout`. These two regressions overlap and cover different revisions. The separate [five-process inventory audit](replay-audit.md) checked all 264 MiniCPM5 source bundles.
 
 ### Hardware references
 
@@ -33,12 +43,12 @@ A fresh local run used Python 3.11.18, taskset -c 0-7, fixed Python hash seed, s
 
 | Run | Wall time | Sweep cache status | Solver time in metadata |
 |---|---:|---|---:|
-| Cold | 3.74 s | miss | recorded in the v3 manifest |
-| Warm | 0.60 s | hit | recorded in the v3 manifest |
+| Cold | 4.73 s | miss | 3.9928 s |
+| Warm | 0.97 s | hit | 0.1349 s |
 
 The canonical 56-row scan contains 16 Prefill and 40 Decode rows. Cold/warm scan.json, analysis.html and scan.parquet compare byte-for-byte. This host was restricted to eight logical CPUs for the run. It is not an isolated standard eight-core reference machine, so the timing is environment evidence and does not certify a benchmark on the specified reference hardware. Run commands and Gantt interpretation are in m2_sweep.md.
 
-The prior broad pytest run completed 185 passed, 3 skipped, 3 deselected, and 234 subtests in 224.28 seconds. The current follow-up focused suite completed 65 passed and 31 subtests across M2 fault handling, routing scenarios and captured/theoretical routing attribution, compiler import, serving, model ingest and replay audit. Ruff, git diff --check, and Python compileall pass on the integrated tree. The optional Tier 0 alignment suite remains a separate reference-alignment check and does not establish silicon accuracy.
+The scan produced 46 COMPLETE points, nine DDR-capacity INVALID points and one context-window INVALID point. The fixed theoretical grid remains unchanged when independent calibration options are omitted.
 
 ### Compiler descriptor sample
 
@@ -46,18 +56,20 @@ runs/verification/gemm_l1_command.bin is 760 bytes with SHA-256 3a30712d04d7eff2
 
 ## Explicit limitations and dependencies
 
-1. RTL waves, silicon microbenchmarks and independent TTFT/TPOT captures are not present. Tier 1 ≤2%, Tier 3 MAPE ≤10% and Tier 4 MAPE ≤15% therefore remain unmet acceptance targets rather than reported results.
-2. The route-capture plumbing and routing-scenarios command are verified using clearly labeled synthetic fixtures. An inference source label alone does not prove dataset identity, and no real evaluation-set capture or frozen provenance was supplied. Synthetic routing, Zipf/Dirichlet draws, and zero correction bias are assumptions for shape analysis, not hardware measurements.
-3. Current MiniCPM5 route ingestion accepts a complete 27-layer capture at one fixed shape. The fixed M2 grid still uses its explicit theoretical routing parameterization. Level 2 can sample reproducible analytical arrival traces but has no production distribution or independent device timing input.
-4. Compiler-descriptor import now handles the two pinned command-stream examples and context assertions, while retaining `PARTIAL` for missing graph-level MappingIR, slice placement and runtime evidence.
-5. Five-process replay is verified for the bounded `prefill_fused` package. Other slices and the full `q_gate_proj` package need separate audit runs.
-6. Independent RTL/silicon profiles and real MiniCPM5 evaluation-set route captures were not supplied. Tier 1, Tier 3 and Tier 4 accuracy targets therefore remain unverified.
+1. Independent NPU-A1 RTL waves, silicon microbenchmarks and end-to-end latency captures were not supplied. Accuracy targets remain open. Calibration test fixtures, including records labeled rtl to exercise the adapter, are synthetic tests.
+2. Real MiniCPM5 evaluation-set per-layer routing and e_score_correction_bias were not supplied. A user-declared inference source does not independently authenticate capture provenance.
+3. The fixed sweep uses theoretical routing and representative layers. Explicit captured-route prediction models all 27 supplied layers at the selected shape. A capture is never copied across unrelated grid shapes.
+4. Compiler binding is limited to the pinned single-slice BF16 contract. It does not recover general outer loops, four-slice placement, initialization or measured execution.
+5. Level 2 evaluates finite supplied arrivals and analytical service times. General model lowering and production service validation remain software and data work.
+6. The §8.2 DveSpec/VaeSpec definitions, MDMA cache size, DDR outstanding depth, L1 efficiency, TRANS throughput, RVV ABI, W4A16 block restrictions and effective FIFO rate still need authoritative specification or measurements.
+7. [The full replay audit](replay-audit.md) verifies the frozen scenario inventory and its prediction evidence. A `COMPLETE` source verdict indicates that the scenario model had sufficient inputs. Its outputs remain analytical predictions.
 
 ## Primary references
 
-- calibration.md
-- routing.md
-- m2_sweep.md
-- M3_SERVING_MODEL_INGEST.md
-- compiler_descriptor.md
-- tasks/plan.md and tasks/todo.md
+- [Calibration](calibration.md)
+- [Routing](routing.md) and [synthetic scenarios](routing_scenarios.md)
+- [M2 sweep](m2_sweep.md)
+- [Serving and model ingestion](M3_SERVING_MODEL_INGEST.md)
+- [Compiler descriptors](compiler_descriptor.md)
+- [Independent replay](replay-audit.md)
+- [Plan](../tasks/plan.md) and [checklist](../tasks/todo.md)

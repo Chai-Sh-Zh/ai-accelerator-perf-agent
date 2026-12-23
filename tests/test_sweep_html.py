@@ -84,6 +84,8 @@ class SweepHtmlTests(unittest.TestCase):
             'fusion_mask': '1111111',
             'hw_cfg_commit_sha': 'test-hardware-commit',
             'cache_key': 'test-cache-key',
+            'calibration': {'version': None, 'cache_state': None, 'sw_revision': None,
+                            'coverage_tag': 'extrapolated'},
             'result_sha256': sha256_obj(cls.rows),
         }
         cls.report = _html(cls.rows, metadata=cls.metadata, parquet=True)

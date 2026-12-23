@@ -18,6 +18,7 @@ from perf_agent.adapters.compiler_descriptor import (
     import_graph_descriptors,
 )
 from perf_agent.ir.base import HW_CFG_PINNED_COMMIT_SHA, canonical_json, sha256_bytes
+from perf_agent.ir.schema_validator import load_ir_schema, validate_against_schema
 
 # Verbatim host-generated gemm_l1_encode_example output, not an NPU observation.
 # Source revisions, build steps and expected register semantics are in docs/compiler_descriptor.md.
@@ -54,6 +55,22 @@ def _xor(payload, index, mask):
 
 def _import(payload, **options):
     return import_descriptors(payload, hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA, **options)
+
+
+def _workload(op_id="op0", m=64, n=64, k=128, *, quant="W16A16", edges=None):
+    return {
+        "workload_id": "compiler_fixture", "source_id": "test", "config_hash": "fixture",
+        "execution_phase": "prefill", "batch_size": 1, "seq_len": m, "kv_len": 0, "chunk_size": m,
+        "expected_total_params": k * n,
+        "operators": [{"op_id": op_id, "op_type": "linear", "engine_hint": "TAE", "quant_format": quant,
+                       "is_mac_op": True, "m_tokens": m, "k_dim": k, "n_dim": n, "vector_elements": 0,
+                       "act_bytes_per_elem": 2, "out_bytes_per_elem": 2, "param_count": k * n,
+                       "cold_fetch_reason": "none", "vae_operator_mode": 0,
+                       "base_addr_act": 0x800000, "base_addr_wgt": 0x810000, "base_addr_out": 0x820000,
+                       "inner_dim_bytes_override": None, "uses_tbd_engine": False, "tbd_item_ids": []}],
+        "edges": list(edges or []), "moe_spec": None, "ragged_batching_mode": "packed",
+        "t_out_tokens": None, "extra_ddr_footprint_bytes": 0, "notes": "compiler descriptor fixture",
+    }
 
 
 class TestCommandStream(unittest.TestCase):
@@ -140,14 +157,76 @@ class TestCompilerDescriptorIntegration(unittest.TestCase):
         cls.plan = _import(GEMM_L1)
 
     def _rewrite(self, updates):
-        data = bytearray(GEMM_L1)
+        return self._rewrite_stream(GEMM_L1, self.plan, updates)
+
+    def _rewrite_stream(self, stream, plan, updates):
+        data = bytearray(stream)
         for descriptor, name, value in updates:
-            spec = self.plan["pipeline"]["descriptors"][descriptor]["fields"][name]
+            spec = plan["pipeline"]["descriptors"][descriptor]["fields"][name]
             pos = spec["stream_word_offset"]
             mask = ((1 << spec["width"]) - 1) << spec["lsb"]
             word = int.from_bytes(data[pos:pos+4], "little")
             data[pos:pos+4] = ((word & ~mask) | (value << spec["lsb"])).to_bytes(4, "little")
         return bytes(data)
+
+    def _second_l1_stream(self, *, act_base=0x820000, weight_base=0x830000, out_base=0x840000):
+        updates = [
+            (0, "sc0_src_base", act_base), (1, "sc0_src_base", weight_base),
+            (0, "sc0_src_len", 16384), (1, "sc0_src_len", 16384),
+            (2, "C", 64), (2, "group_c", 64), (2, "out_src_base", out_base),
+            (2, "act_stride_W", 128), (2, "act_stride_N", 8192),
+            (2, "wgt_stride_K", 128),
+        ]
+        for descriptor in (0, 1):
+            for side in ("src", "dst"):
+                updates.extend([
+                    (descriptor, f"sc0_{side}_dimsize0", 64),
+                    (descriptor, f"sc0_{side}_stride1", 128),
+                    (descriptor, f"sc0_{side}_stride2", 8192),
+                    (descriptor, f"sc0_{side}_stride3", 8192),
+                ])
+        return self._rewrite(updates)
+
+    def _second_ddr_stream(self):
+        plan = _import(GEMM_DDR)
+        updates = [
+            (0, "src_base_addr_l", 0x80020000), (0, "dst_base_addr_l", 0x90820000), (0, "src_length_l", 8192),
+            (1, "src_base_addr_l", 0x80030000), (1, "dst_base_addr_l", 0x90830000), (1, "src_length_l", 8192),
+            (2, "sc0_src_base", 0x820000), (2, "sc0_src_len", 8192),
+            (3, "sc0_src_base", 0x830000), (3, "sc0_src_len", 8192),
+            (4, "C", 64), (4, "group_c", 64), (4, "out_src_base", 0x840000),
+            (4, "act_stride_W", 128), (4, "act_stride_N", 8192),
+            (4, "wgt_stride_K", 128),
+            (5, "src_base_addr_l", 0x90840000), (5, "dst_base_addr_l", 0x80040000),
+            (5, "src_length_l", 8192), (5, "dst_length_l", 8192),
+        ]
+        for descriptor in (0, 1):
+            for side in ("src", "dst"):
+                updates.extend([(descriptor, f"{side}_dimsize_0", 64),
+                                (descriptor, f"{side}_stride_1", 128),
+                                (descriptor, f"{side}_stride_2", 8192),
+                                (descriptor, f"{side}_stride_3", 8192)])
+        for descriptor in (2, 3):
+            for side in ("src", "dst"):
+                updates.append((descriptor, f"sc0_{side}_dimsize0", 64))
+                updates.append((descriptor, f"sc0_{side}_stride1", 128))
+                updates.append((descriptor, f"sc0_{side}_stride2", 8192))
+                updates.append((descriptor, f"sc0_{side}_stride3", 8192))
+        return self._rewrite_stream(GEMM_DDR, plan, updates)
+
+    @staticmethod
+    def _two_l1_workload():
+        workload = _workload()
+        second = dict(workload["operators"][0])
+        second.update(op_id="op1", k_dim=64, param_count=4096, base_addr_act=0x820000,
+                      base_addr_wgt=0x830000, base_addr_out=0x840000)
+        workload["operators"] = [workload["operators"][0], second]
+        workload["expected_total_params"] = 12288
+        workload["edges"] = [{"edge_id": "e0", "src_op": "op0", "dst_op": "op1",
+                                 "tensor_id": "hidden", "logical_bytes": 8192,
+                                 "residency_state": "resident_l1",
+                                 "requires_multi_pass_reduction": False, "reduction_row_bytes": 0}]
+        return workload
 
     def test_real_ddr_pipeline_recovers_ldma_schedule_and_paths(self):
         plan = _import(GEMM_DDR)
@@ -254,6 +333,205 @@ class TestCompilerDescriptorIntegration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dependency cycle"):
                 import_graph_descriptors(json.dumps(manifest).encode(), manifest_dir=root,
                                          hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA)
+
+    def test_graph_manifest_binds_explicit_workload_and_exports_schema_valid_mapping_ir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "stream.bin").write_bytes(GEMM_L1)
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "bound",
+                        "expected_active_slices": [0],
+                        "operators": [{"op_id": "op0", "stream_path": "stream.bin", "stream_sha256": GEMM_SHA}],
+                        "edges": []}
+            workload = _workload()
+            (root / "workload.json").write_text(json.dumps(workload))
+            args = {"manifest_dir": root, "hw_cfg_dir": HW_CFG, "hw_cfg_commit": HW_CFG_PINNED_COMMIT_SHA,
+                    "workload_json": (root / "workload.json").read_bytes()}
+            plan = import_graph_descriptors(json.dumps(manifest).encode(), **args)
+            self.assertEqual(plan["result_verdict"], "PARTIAL")
+            self.assertTrue(plan["workload_binding"]["verified"])
+            self.assertEqual(plan["workload_binding"]["operator_coverage"], 1)
+            self.assertTrue(plan["coverage"]["mapping_ir_generated"])
+            self.assertTrue(plan["coverage"]["mapping_ir_schema_validated"])
+            self.assertFalse(plan["coverage"]["mapping_ir_verified"])
+            mapping_ir = plan["mapping_ir"]
+            self.assertEqual(mapping_ir["operator_mappings"][0]["op_id"], "op0")
+            self.assertEqual(mapping_ir["operator_mappings"][0]["s_tile"], 64)
+            self.assertEqual(mapping_ir["operator_mappings"][0]["k_tile"], 128)
+            self.assertEqual(validate_against_schema(mapping_ir, load_ir_schema("mapping_ir")), [])
+            self.assertIn("slice-0 tile", plan["missing_for_complete_mapping_ir"][0])
+
+            parser = argparse.ArgumentParser()
+            compiler_cli.register_parser(parser.add_subparsers(dest="command"))
+            cli_args = parser.parse_args(["import-descriptors", "--manifest", str(root / "graph.json"),
+                                          "--workload", str(root / "workload.json"), "--out-dir", str(root / "out"),
+                                          "--hw-cfg-dir", str(HW_CFG), "--hw-cfg-commit", HW_CFG_PINNED_COMMIT_SHA])
+            (root / "graph.json").write_text(json.dumps(manifest))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(compiler_cli.run(cli_args), 0)
+            exported = json.loads((root / "out/compiler_graph_mapping_plan.json").read_text())
+            self.assertIsNotNone(exported["mapping_ir"])
+            self.assertEqual(json.loads((root / "out/mapping_ir.json").read_text()), exported["mapping_ir"])
+            self.assertEqual(json.loads((root / "out/workload_ir.json").read_text()), exported["workload_ir"])
+            artifact_manifest = json.loads((root / "out/artifact_manifest.json").read_text())
+            self.assertEqual(artifact_manifest["result_verdict"], "PARTIAL")
+            for name in ("compiler_graph_mapping_plan.json", "mapping_ir.json", "workload_ir.json"):
+                self.assertEqual(artifact_manifest["artifact_sha256"][name],
+                                 sha256_bytes((root / "out" / name).read_bytes()))
+
+    def test_graph_workload_binding_rejects_shape_semantics_edges_and_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "stream.bin").write_bytes(GEMM_L1)
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "bound",
+                        "operators": [{"op_id": "op0", "stream_path": "stream.bin", "stream_sha256": GEMM_SHA}],
+                        "edges": []}
+
+            def run(workload, graph=manifest):
+                return import_graph_descriptors(json.dumps(graph).encode(), manifest_dir=root,
+                                                hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA,
+                                                workload_json=json.dumps(workload).encode())
+
+            changed = _workload(m=32)
+            with self.assertRaisesRegex(ValueError, "shape mismatch"):
+                run(changed)
+            changed = _workload(quant="W4A16_RAW")
+            with self.assertRaisesRegex(ValueError, "Unsupported workload semantics"):
+                run(changed)
+            changed = _workload()
+            changed["operators"][0]["op_type"] = "attention"
+            with self.assertRaisesRegex(ValueError, "Unsupported workload semantics"):
+                run(changed)
+            changed = _workload(op_id="other")
+            with self.assertRaisesRegex(ValueError, "operator IDs"):
+                run(changed)
+            changed = _workload()
+            edge = {"edge_id": "e", "src_op": "missing", "dst_op": "op0", "tensor_id": "t",
+                    "logical_bytes": 0, "residency_state": "resident_l1",
+                    "requires_multi_pass_reduction": False, "reduction_row_bytes": 0}
+            changed["edges"] = [edge]
+            with self.assertRaisesRegex(ValueError, "outside the bound graph"):
+                run(changed)
+            changed = _workload()
+            changed["edges"] = [{**edge, "src_op": "op0"}]
+            graph = {**manifest, "edges": [{"producer": "op0", "consumer": "op0", "tensor_id": "other"}]}
+            with self.assertRaisesRegex(ValueError, "self-reference"):
+                run(changed, graph)
+
+    def test_graph_mapping_does_not_claim_four_slice_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "stream.bin").write_bytes(GEMM_L1)
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "four",
+                        "expected_active_slices": [0, 1, 2, 3],
+                        "operators": [{"op_id": "op0", "stream_path": "stream.bin", "stream_sha256": GEMM_SHA}],
+                        "edges": []}
+            with self.assertRaisesRegex(ValueError, "only the encoded slice 0"):
+                import_graph_descriptors(json.dumps(manifest).encode(), manifest_dir=root,
+                                         hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA,
+                                         workload_json=json.dumps(_workload()).encode())
+
+    def test_graph_mapping_binds_two_l1_streams_with_real_edge_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            second = self._second_l1_stream()
+            (root / "first.bin").write_bytes(GEMM_L1)
+            (root / "second.bin").write_bytes(second)
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "chain",
+                        "expected_active_slices": [0],
+                        "operators": [
+                            {"op_id": "op0", "stream_path": "first.bin", "stream_sha256": GEMM_SHA},
+                            {"op_id": "op1", "stream_path": "second.bin",
+                             "stream_sha256": sha256_bytes(second)}],
+                        "edges": [{"producer": "op0", "consumer": "op1", "tensor_id": "hidden"}]}
+            plan = import_graph_descriptors(json.dumps(manifest).encode(), manifest_dir=root,
+                                            hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA,
+                                            workload_json=json.dumps(self._two_l1_workload()).encode())
+            self.assertEqual([m["op_id"] for m in plan["mapping_ir"]["operator_mappings"]], ["op0", "op1"])
+            self.assertEqual(plan["mapping_ir"]["operator_mappings"][1]["k_tile"], 64)
+            self.assertEqual(plan["workload_binding"]["edge_coverage"], 1)
+            self.assertTrue(plan["coverage"]["mapping_ir_generated"])
+
+    def test_graph_mapping_binds_two_ddr_streams_with_materialized_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            second = self._second_ddr_stream()
+            (root / "first.bin").write_bytes(GEMM_DDR)
+            (root / "second.bin").write_bytes(second)
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "ddr_chain",
+                        "expected_active_slices": [0],
+                        "operators": [
+                            {"op_id": "op0", "stream_path": "first.bin", "stream_sha256": GEMM_DDR_SHA},
+                            {"op_id": "op1", "stream_path": "second.bin",
+                             "stream_sha256": sha256_bytes(second)}],
+                        "edges": [{"producer": "op0", "consumer": "op1", "tensor_id": "hidden"}]}
+            workload = self._two_l1_workload()
+            workload["operators"][0].update(base_addr_act=0x800000, base_addr_wgt=0x810000, base_addr_out=0x820000)
+            workload["operators"][1].update(base_addr_act=0x820000, base_addr_wgt=0x830000, base_addr_out=0x840000)
+            workload["edges"][0]["residency_state"] = "materialized_ddr"
+            plan = import_graph_descriptors(json.dumps(manifest).encode(), manifest_dir=root,
+                                            hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA,
+                                            workload_json=json.dumps(workload).encode())
+            self.assertEqual(plan["mapping_ir"]["operator_mappings"][1]["k_tile"], 64)
+            self.assertTrue(plan["coverage"]["mapping_ir_schema_validated"])
+
+    def test_graph_mapping_rejects_edge_bytes_addresses_order_and_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            second = self._second_l1_stream()
+            (root / "first.bin").write_bytes(GEMM_L1)
+            (root / "second.bin").write_bytes(second)
+            operators = [
+                {"op_id": "op0", "stream_path": "first.bin", "stream_sha256": GEMM_SHA},
+                {"op_id": "op1", "stream_path": "second.bin", "stream_sha256": sha256_bytes(second)},
+            ]
+            edge = {"producer": "op0", "consumer": "op1", "tensor_id": "hidden"}
+            manifest = {"schema_version": "compiler_graph_manifest.v1", "graph_id": "chain",
+                        "expected_active_slices": [0], "operators": operators, "edges": [edge]}
+
+            def run(workload, graph=manifest):
+                return import_graph_descriptors(json.dumps(graph).encode(), manifest_dir=root,
+                                                hw_cfg_dir=HW_CFG, hw_cfg_commit=HW_CFG_PINNED_COMMIT_SHA,
+                                                workload_json=json.dumps(workload).encode())
+
+            changed = self._two_l1_workload()
+            changed["edges"][0]["logical_bytes"] = 4096
+            with self.assertRaisesRegex(ValueError, "shape/byte mismatch"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["operators"][1]["base_addr_act"] = 0x850000
+            with self.assertRaisesRegex(ValueError, "buffer addresses"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["edges"][0]["requires_multi_pass_reduction"] = True
+            with self.assertRaisesRegex(ValueError, "reduction or staging"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["edges"][0]["residency_state"] = "materialized_ddr"
+            with self.assertRaisesRegex(ValueError, "resident_l1"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["edges"][0]["tensor_id"] = "other"
+            with self.assertRaisesRegex(ValueError, "exactly match"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["operators"] = list(reversed(changed["operators"]))
+            reversed_graph = {**manifest, "operators": list(reversed(operators))}
+            with self.assertRaisesRegex(ValueError, "topological order"):
+                run(changed, reversed_graph)
+            changed = self._two_l1_workload()
+            changed["operators"][1]["param_count"] = 4095
+            with self.assertRaisesRegex(ValueError, "param_count"):
+                run(changed)
+            changed = self._two_l1_workload()
+            changed["expected_total_params"] = 1
+            with self.assertRaisesRegex(ValueError, "expected_total_params"):
+                run(changed)
+            changed = self._two_l1_workload()
+            duplicate = {"producer": "op0", "consumer": "op1", "tensor_id": "other"}
+            duplicate_graph = {**manifest, "edges": [edge, duplicate]}
+            changed["edges"].append({**changed["edges"][0], "edge_id": "e1", "tensor_id": "other"})
+            with self.assertRaisesRegex(ValueError, "multiple inputs"):
+                run(changed, duplicate_graph)
 
     def test_graph_manifest_rejects_hash_path_id_and_edge_errors(self):
         with tempfile.TemporaryDirectory() as tmp:

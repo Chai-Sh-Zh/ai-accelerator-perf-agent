@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 from perf_agent import __version__ as ENGINE_VERSION
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
+from perf_agent.calibration.cli import add_tier1_options, apply_tier1_options
 from perf_agent.engine.sensitivity import (
     CHUNK_SIZES,
     DECODE_BATCHES,
@@ -36,6 +37,7 @@ def register_parser(sub: argparse._SubParsersAction) -> None:
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--fusion-mask", default="1111111")
     parser.add_argument("--parquet", action="store_true", help="Also emit scan.parquet when pyarrow is available")
+    add_tier1_options(parser)
 
 
 _BOTTLENECK_COLORS = {
@@ -398,6 +400,7 @@ def _html(rows: list[dict], *, metadata: dict, parquet: bool) -> str:
 <details><summary>Provenance</summary><p>Hardware commit <code>{_esc(metadata['hw_cfg_commit_sha'])}</code></p>
 <p>Solver <code>{_esc(SOLVER_VERSION)}</code> · package <code>{_esc(ENGINE_VERSION)}</code></p>
 <p>Scenario overrides</p><pre>{_esc(canonical_json(SCENARIO_OVERRIDES))}</pre>
+<p>Calibration scope</p><pre>{_esc(canonical_json(metadata.get('calibration')))}</pre>
 <p>Cache key <code>{_esc(metadata['cache_key'])}</code></p>
 <p>Scan SHA-256 <code>{_esc(metadata['result_sha256'])}</code></p></details></header>
 <p>Each cell shows predicted cycles in millions and its dominant resource. Select a cell for details.
@@ -469,7 +472,7 @@ def _store(db: Path, cache_key: str, payload: bytes) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    hw = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)
+    hw = apply_tier1_options(args, load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir))
     if not math.isfinite(args.alpha) or args.alpha <= 0:
         raise ValueError("--alpha must be finite and positive")
     cache_root = args.cache_root or (args.out_dir / ".cache")
@@ -490,7 +493,11 @@ def run(args: argparse.Namespace) -> int:
     elapsed = time.perf_counter() - start
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "scan.json").write_bytes(payload)
+    calibration = {"version": hw.measured_effective.calibration_version,
+                   "cache_state": args.cache_state, "sw_revision": args.sw_revision,
+                   "coverage_tag": "extrapolated"}
     metadata = {"cache_key": cache_key, "cache_hit": cache_hit, "points": len(rows),
+                "calibration": calibration,
                 "elapsed_seconds": elapsed, "result_sha256": sha256_bytes(payload),
                 "hw_cfg_commit_sha": hw.hw_cfg_commit_sha, **settings}
     (args.out_dir / "scan_metadata.json").write_text(canonical_json(metadata), encoding="utf-8")

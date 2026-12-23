@@ -27,7 +27,7 @@ Baseline `8a62c60e0192bad854bccc47b129e0208adc5905` is M1a/M1b. This checklist t
 
 ## Verification and delivery
 
-- [x] Complete the latest broad quick suite and static checks against the final integrated tree (185 passed, 3 skipped, 3 deselected, 234 subtests. Ruff, compileall, and diff checks passed).
+- [x] Complete the integrated regression against the pinned ARCH_MODEL_DIR (234 passed, 3 deselected, 275 subtests). The three long inventory tests passed in an earlier full-suite process. Ruff, compileall and diff checks passed.
 - [x] Record Tier 0 reference alignment and frozen hw_cfg integrity separately from silicon evidence.
 - [ ] Receive independent RTL/silicon profiles and real MiniCPM5 evaluation-set route captures before accuracy acceptance.
 - [x] The initial delivery was pushed as 847403a on main.
@@ -41,4 +41,15 @@ Source spec ai-accelerator-perf-agent-final-solution.md §§3, 5, 7 and 8. Indep
 3. Extend compiler input across pinned L1 and DDR stream examples, bind optional context assertions and keep incomplete graph streams partial.
 4. Extend Level 2 with frozen seeded arrivals, reusable prefixes, mixed batching and queue metrics. Add HF SwiGLU and bound-symbolic-dimension ONNX lowering with explicit unsupported-input diagnostics.
 5. Audit five independent replays from a manifest, checking four core IR files, report and evidence hashes, coverage and tamper detection. The `prefill_fused` case has passed.
-6. Integrate the command paths and focused regressions. Broader M2 timing evidence remains valid from the previous recorded run. Real Tier 1/3/4 accuracy acceptance and production routing need the external §8.2 inputs.
+6. Integrate the command paths and focused regressions. Real Tier 1/3/4 accuracy acceptance and production routing need the external §8.2 inputs.
+
+## Follow-up against 8f24278
+
+The remaining software work is split into independently verifiable increments.
+
+1. Validate per-token top-k choices, derive conserved layer histograms and preserve the input byte digest. Run the captured and theoretical graphs through the existing full-graph coarse DES adapter. Check differing layer assignments and prediction replay arguments with focused routing tests.
+2. Extend the restricted compiler manifest contract into an explicitly bound WorkloadIR and MappingIR path where descriptor evidence supports it. Reject unsupported semantic or slice mappings. Verify positive and negative compiler fixtures.
+3. Extend ONNX lowering to shared-weight batched MatMul and documented pointwise broadcasting. Preserve unsupported-input diagnostics and verify prediction with synthetic graphs.
+4. Harden replay evidence correspondence and process isolation. Verify five independent q_gate_proj runs, then audit all 264 MiniCPM5 slices with five independent processes each. The full 1,320-run audit and saved-report recheck passed.
+5. Exercise the committed serving distribution example through the main CLI. Verify sampled trace replay and artifact integrity.
+6. Run the integrated tests, static checks and review the final diff before committing and pushing. Keep external precision acceptance and general compiler integration open until their required inputs exist. The implementation-status and replay-audit documents record the evidence and its boundaries.

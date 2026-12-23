@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+from dataclasses import asdict
 from pathlib import Path
 
 from perf_agent.adapters.hw_cfg_adapter import load_hardware_performance_ir
@@ -18,7 +19,7 @@ from perf_agent.calibration.core import (
     fit_calibration,
     load_tier1,
 )
-from perf_agent.ir.base import OptimalityLevel, RunMode, SolverMode, canonical_json
+from perf_agent.ir.base import OptimalityLevel, RunMode, SolverMode, canonical_json, sha256_bytes, sha256_obj
 from perf_agent.ir.hardware import HardwarePerformanceIR
 from perf_agent.ir.mapping import MappingIR, OperatorMapping
 
@@ -46,6 +47,7 @@ def apply_tier1_options(args: argparse.Namespace, hw_ir: HardwarePerformanceIR) 
 def add_calibration_parser(sub: argparse._SubParsersAction) -> None:
     calibrate = sub.add_parser("calibrate", help="Fit and persist an independent trace calibration record")
     calibrate.add_argument("--trace", type=Path, required=True)
+    calibrate.add_argument("--expected-input-sha256", help="Verify trace file bytes before fitting or publication")
     calibrate.add_argument("--out-store", type=Path, required=True)
     calibrate.add_argument("--hw-cfg-dir", type=Path)
     calibrate.add_argument("--reviewer", help="Publish after explicit Tier 0/1/2 checks are supplied")
@@ -53,8 +55,13 @@ def add_calibration_parser(sub: argparse._SubParsersAction) -> None:
     calibrate.add_argument("--base-store", type=Path,
                            help="Calibration store containing approved lower-tier base records")
 
+    add_routing_parser(sub)
+
+
+def add_routing_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     routing = sub.add_parser("routing-stats", help="Validate per-layer MiniCPM5 routing and emit Workload IR")
     routing.add_argument("--input", type=Path, required=True)
+    routing.add_argument("--expected-input-sha256", help="Verify routing file bytes against the recorded digest")
     routing.add_argument("--out-dir", type=Path, required=True)
     routing.add_argument("--sample-id")
     routing.add_argument("--split", choices=("train", "validation", "test"))
@@ -64,6 +71,7 @@ def add_calibration_parser(sub: argparse._SubParsersAction) -> None:
     routing.add_argument("--hw-cfg-dir", type=Path)
     routing.add_argument("--predict", action="store_true", help="Run the standard deterministic Gate 1-4 prediction")
     add_tier1_options(routing)
+    return routing
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -71,10 +79,14 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(canonical_json(value), encoding="utf-8")
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, *, replay_command_override: str | None = None) -> int:
     if args.command == "calibrate":
         hw = load_hardware_performance_ir(hw_cfg_dir=args.hw_cfg_dir)
-        record = fit_calibration(load_traces(args.trace), hw)
+        snapshot = args.trace.read_bytes()
+        input_digest = sha256_bytes(snapshot)
+        if args.expected_input_sha256 is not None and args.expected_input_sha256 != input_digest:
+            raise ValueError("Trace input SHA-256 differs from --expected-input-sha256")
+        record = fit_calibration(load_traces(args.trace, snapshot=snapshot), hw)
         base_store = None
         if args.reviewer is not None:
             if args.checks is None:
@@ -93,6 +105,7 @@ def run(args: argparse.Namespace) -> int:
         store = CalibrationStore(args.out_store)
         version = store.save(record)
         payload = dict(version=version, approved=record.approved,
+                       input_sha256=input_digest, dataset_sha256=sha256_obj(record.traces),
                        configured_spec_sha256=record.configured_spec_sha256,
                        hw_cfg_commit_sha=record.hw_cfg_commit_sha,
                        groups=[fit.group for fit in record.fits],
@@ -105,7 +118,7 @@ def run(args: argparse.Namespace) -> int:
         print(canonical_json(payload), end="")
         return 0
 
-    dataset = load_routing_dataset(args.input)
+    dataset = load_routing_dataset(args.input, expected_input_sha256=args.expected_input_sha256)
     first = dataset.rows[0]
     split = args.split or first.split
     split_first = next((row for row in dataset.rows if row.split == split), None)
@@ -133,11 +146,13 @@ def run(args: argparse.Namespace) -> int:
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     _write_json(args.out_dir / "routing_summary.json", summary)
+    _write_json(args.out_dir / "routing_shape_comparison.json", dataset.shape_metrics(hw))
     _write_json(args.out_dir / "workload_ir.json", graph)
     result: dict[str, object] = {"routing_summary": summary, "workload_id": graph.workload_id,
                                  "routing_dataset_sha256": summary["dataset_sha256"],
                                  "coverage_tag": "extrapolated"}
     if args.predict:
+        from perf_agent.engine.coarse_des import schedule_workload
         from perf_agent.engine.legality import auto_retile_mapping
         from perf_agent.orchestrator.runner import run_perf_analysis
 
@@ -148,14 +163,17 @@ def run(args: argparse.Namespace) -> int:
         mapping, _ = auto_retile_mapping(graph, hw, mapping)
         overrides = {"w4a16_g128_block_quant_restriction": False, "trans_l1_bw_bytes": 64,
                      "rvv_fallback_cycles": "parametric_excluded"}
-        replay = ["perf-agent", "routing-stats", "--predict", "--input", str(args.input),
-                  "--sample-id", sample_id, "--split", split, "--out-dir", str(args.out_dir)]
+        replay = ["perf-agent", "routing-stats", "--predict", "--input", str(args.input.resolve()),
+                  "--sample-id", sample_id, "--split", split, "--out-dir", str(args.out_dir),
+                  "--batch", str(batch), "--sequence", str(sequence), "--past", str(past),
+                  "--expected-input-sha256", dataset.input_sha256]
         for key in ("hw_cfg_dir", "calibration_store", "calibration_version", "cache_state", "sw_revision"):
             if getattr(args, key) is not None:
                 replay.extend(["--" + key.replace("_", "-"), str(getattr(args, key))])
+        replay_command = replay_command_override or shlex.join(replay)
         prediction = run_perf_analysis(workload=graph, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
                                        output_dir=args.out_dir / "prediction", assumption_overrides=overrides,
-                                       replay_command=shlex.join(replay))
+                                       replay_command=replay_command)
         result["prediction_assumption_overrides"] = overrides
         result["prediction_calibration_version"] = hw.measured_effective.calibration_version
         result["prediction_sample_id"] = sample_id
@@ -181,10 +199,7 @@ def run(args: argparse.Namespace) -> int:
             workload=theoretical_graph, hw=hw, mapping=theoretical_mapping,
             run_mode=RunMode.SCENARIO, output_dir=args.out_dir / "theoretical_prediction",
             assumption_overrides=overrides,
-            replay_command=shlex.join(["perf-agent", "routing-stats", "--predict",
-                                       "--input", str(args.input), "--sample-id", sample_id,
-                                       "--split", split, "--out-dir",
-                                       str(args.out_dir / "theoretical_prediction")]),
+            replay_command=replay_command,
         )
         captured_cycles = float(prediction.result.total_cycles)
         theoretical_cycles = float(theoretical.result.total_cycles)
@@ -192,6 +207,7 @@ def run(args: argparse.Namespace) -> int:
             "captured_source": selected[0].source,
             "captured_dataset_id": selected[0].dataset_id,
             "captured_dataset_sha256": summary["dataset_sha256"],
+            "captured_input_sha256": dataset.input_sha256,
             "captured_prediction_cycles": captured_cycles,
             "theoretical_prediction_cycles": theoretical_cycles,
             "captured_minus_theoretical_cycles": captured_cycles - theoretical_cycles,
@@ -203,6 +219,29 @@ def run(args: argparse.Namespace) -> int:
         result["theoretical_prediction_run_dir"] = (
             str(theoretical.bundle.run_dir) if theoretical.bundle else None
         )
+        schedules = {}
+        for name, workload, run_mapping, run in (
+            ("captured", graph, mapping, prediction),
+            ("theoretical", theoretical_graph, theoretical_mapping, theoretical),
+        ):
+            if run.result.result_verdict.value not in {"COMPLETE", "PARTIAL"}:
+                schedules[name] = {"status": "unavailable", "prediction_verdict": run.result.result_verdict.value}
+                continue
+            schedule = schedule_workload(workload, hw, run.result.operator_results, run_mapping)
+            schedules[name] = {"status": "completed", **asdict(schedule)}
+        des_result = {
+            "scope": "full graph in WorkloadIR submission order with analytical operator durations",
+            "coverage_tag": "extrapolated", "evidence_type": "ANALYTICAL_DERIVATION",
+            "hardware_measurement": False, "input_sha256": dataset.input_sha256,
+            "dataset_sha256": summary["dataset_sha256"], "source": selected[0].source,
+            "schedules": schedules,
+        }
+        if all(value["status"] == "completed" for value in schedules.values()):
+            des_result["captured_minus_theoretical_cycles"] = (
+                schedules["captured"]["makespan"] - schedules["theoretical"]["makespan"]
+            )
+        _write_json(args.out_dir / "routing_des_comparison.json", des_result)
+        result["routing_des_comparison"] = str(args.out_dir / "routing_des_comparison.json")
     _write_json(args.out_dir / "routing_result.json", result)
     print(canonical_json(result), end="")
     return 0

@@ -22,9 +22,9 @@ Prefill 产生首个输出 token。`decode_steps` 表示之后执行的 forward 
 | 输入 | 元数据能力 | 可预测子集 |
 | --- | --- | --- |
 | HF + Safetensors | 配置哈希、分片索引一致性、张量 dtype/shape/offset、总元素量、头部哈希，可调用可信 `hf_inspect.py` 离线交叉校验 | 显式选择的单个二维 F16/BF16 线性权重，或 gate/up/SwiGLU/down MLP block。偏置排除。 |
-| ONNX | 文件哈希、官方 checker、形状推导、符号维数、图边、初始化器、opset | 标准 MatMul、Sigmoid、Mul、Add DAG。符号维度须显式绑定正整数。其他算子和广播会拒绝。 |
+| ONNX | 文件哈希、官方 checker、形状推导、符号维数、图边、初始化器、opset | W16A16 rank-2 MatMul，以及共享 `[K,N]` 权重的 rank-3 `[B,S,K]` MatMul。支持同形 Sigmoid/Mul/Add 链，和 rank-3 的通道 bias Add，bias 形状为 `[N]`、`[1,N]` 或 `[1,1,N]`。符号维度须显式绑定正整数。 |
 
-ONNX 摄入拒绝外置权重、嵌套子图和稀疏初始化器。降低为 Workload IR 时会拒绝未绑定维度、不支持算子、广播、共享初始化器和未计入的参数，避免忽略部分图后输出完整预测。HF 路径只读取权重元数据，不执行模型目录中的自定义 Python 代码。元数据哈希不覆盖 Safetensors 权重 payload。
+ONNX 摄入拒绝外置权重、嵌套子图和稀疏初始化器。Rank-3 token 数按 `B*S` 展开到 Workload IR 的矩阵与向量算子。Bias 元素计入参数总量和 Add 的权重流量。Lowering 会拒绝未绑定维度、不支持算子、非通道 bias 广播、共享 initializer 的多次消费、未消费输入或未计入的初始化器，避免忽略部分图后输出完整预测。HF 路径只读取权重元数据，不执行模型目录中的自定义 Python 代码。元数据哈希不覆盖 Safetensors 权重 payload。
 
 任意 Transformer、MoE 或带任意算子 ONNX 的通用端到端预测，仍需要扩展 lowering 与对应内核模型。专用 MiniCPM5 路径继续使用现有确定性适配器。
 
@@ -48,9 +48,13 @@ perf-agent ingest-model \
 python -m pytest -q tests/test_serving_level2.py tests/test_model_ingest.py
 ```
 
+## 独立进程重放
+
+支持的 HF 与 ONNX 预测包可通过 `python -m perf_agent.replay --manifest ... --report ... --runs 5 --model-input ...` 重放。输入必须匹配原始记录的哈希。每次使用独立进程、临时输出和内容存储，源 RunManifest 内容保持不变。HF 核对配置和 Safetensors 头部哈希，ONNX 核对完整文件哈希。HF 权重 payload 不在元数据哈希范围内。重放不会执行外部 `--hf-inspect` 脚本。
+
 ## 本次验证
 
-- 17 项定向测试通过，包含主 CLI 路由、五次独立进程重放、哈希一致、KV 队首阻塞、经验采样与 trace 重放、混合 token budget、前缀共享、P95/P99、HTML 转义、HF SwiGLU、ONNX symbolic binding 和非法模型处理。
+- 模型摄入与服务共 25 项定向测试纳入回归，包含主 CLI 路由、五次独立进程重放、哈希一致、KV 队首阻塞、经验采样与 trace 重放、混合 token budget、前缀共享、P95/P99、HTML 转义、HF SwiGLU、ONNX 符号维度绑定、批量矩阵乘、通道偏置和非法模型处理。
 - 对合成 BF16 Safetensors 分片调用现有 ArchEva `hf_inspect.py` 交叉核对成功，再经正式 CLI 得到四门禁通过的预测包。
 - 在禁网 headless Chromium 中验证报告加载、请求筛选与批次展开。浏览器验证未增加产品运行时依赖。
 - 样例为合成数据。本次验证证明功能正确性与可复现性，硬件预测精度仍需独立 RTL 或硅后 trace 验收。

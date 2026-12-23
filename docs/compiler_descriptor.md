@@ -1,6 +1,6 @@
 # Compiler descriptor import
 
-`perf-agent import-descriptors` reads the compiler's little-endian HSU command stream and writes a deterministic `compiler_mapping_plan.json` plus a SHA-256 artifact manifest. A successful import returns `result_verdict: PARTIAL`. The plan records recovered descriptor fields, per-write source offsets and supported memory paths. It leaves `mapping_ir` null because one encoded tile does not define a graph-wide assignment.
+`perf-agent import-descriptors` reads the compiler's little-endian HSU command stream and writes a deterministic `compiler_mapping_plan.json` plus a SHA-256 artifact manifest. A successful import returns `result_verdict: PARTIAL`. The plan records recovered descriptor fields, per-write source offsets and supported memory paths. A single stream leaves `mapping_ir` null because one encoded tile does not define a graph-wide assignment.
 
 ## Supported input
 
@@ -53,7 +53,24 @@ When more than one command stream is available, `import-descriptors` also accept
 
 The graph result reports operator and edge coverage, observed stream slices, and every stream hash verification. `graph_complete: true` is retained as a declaration. It does not certify complete MappingIR. Graph-wide tiling, four-slice placement, inter-operator scheduling, runtime counter initialization and retirement remain unverified, so a successfully decoded manifest remains `PARTIAL`. A context's `whole_graph` and runtime fields are declarations bound to a stream hash. They are never promoted to independent verification without an external graph or runtime evidence artifact.
 
-Example manifest shape
+Pass `--workload` or its `--workload-ir` alias with a manifest to bind every manifest operator to an explicit WorkloadIR document. The binding checks the canonical WorkloadIR schema, exact operator IDs and order, dense batch-1 BF16 TAE MatMul semantics, one encoded slice per operator, dimensions, parameter counts and the expected total. Every WorkloadIR edge must match the manifest producer, consumer and tensor identity. The edge checks compare the producer's actual output address, consumer activation address and payload bytes. L1 edges require the resident buffer to match exactly. DDR edges require the materialized store and next load endpoints to match exactly. Unsupported copies, staging, reductions, multiple activation inputs, cycles, reversed order and overwritten producer buffers are rejected.
+
+The bound graph writes three deterministic files under `--out-dir`. `compiler_graph_mapping_plan.json` contains the aggregate evidence, `workload_ir.json` is the canonical validated WorkloadIR copy, and `mapping_ir.json` is the schema-validated sidecar generated from the decoded streams. `artifact_manifest.json` records SHA-256 digests for all files. `coverage.mapping_ir_generated` and `coverage.mapping_ir_schema_validated` describe this generation. `coverage.mapping_ir_verified` remains false because descriptor bytes cannot prove production placement, execution or measured performance.
+
+Use a manifest with `0` as its only expected slice, or omit `expected_active_slices`. Supply a matching WorkloadIR file in the same invocation.
+
+```sh
+.venv/bin/perf-agent import-descriptors \
+  --manifest /path/to/graph.json \
+  --workload-ir /path/to/workload_ir.json \
+  --hw-cfg-dir ../hw_cfg_gerrit_work \
+  --hw-cfg-commit 783b5578f7718ab1a3d2bd39b99fb2851df2a0b5 \
+  --out-dir /tmp/compiler_graph_plan
+```
+
+The manifest's `stream_sha256` values and the workload's buffer addresses are source-bound inputs. A successful graph bind still reports `PARTIAL`. The sidecar represents only the streams that were decoded at slice 0. It does not estimate single-slice timing and it does not claim the production core's four-slice MappingIR.
+
+The following example declares four expected slices for manifest-only aggregation. Binding a WorkloadIR to this declaration would fail because the streams cover only slice 0.
 
 ```json
 {

@@ -1068,6 +1068,11 @@ def _solve_non_mac_op(
         ddr_rd = in_bytes
     norm_weights = ((op.param_count if op.param_count is not None else op.n_dim) * op.quant_format.weight_bytes_per_param
                     if op.op_type in {"rmsnorm", "residual_add_rmsnorm"} else 0.0)
+    # A broadcast bias is a model parameter and its read is external DDR traffic.
+    # Keep the additional vector separate from the activation and output ledgers.
+    pointwise_weights = (op.param_count * op.quant_format.weight_bytes_per_param
+                         if op.op_type == "add" and op.param_count is not None else 0.0)
+    non_mac_weights = norm_weights + pointwise_weights
     kv_write = 0.0
     if op.op_type in {"kv_append", "rope_kv_append"}:
         # Frozen MiniCPM5 has two KV heads of width 128, K and V, in BF16.
@@ -1076,7 +1081,7 @@ def _solve_non_mac_op(
     extra_kv_write = max(0.0, kv_write - ddr_wr)
     ddr_wr += extra_kv_write
     out_bytes += extra_kv_write
-    ddr_rd += norm_weights
+    ddr_rd += non_mac_weights
     ddr_tot = ddr_rd + ddr_wr
 
     resolved_tbds = (
@@ -1091,7 +1096,7 @@ def _solve_non_mac_op(
                   if input_edges else
                   (in_bytes if input_residency == ResidencyState.FUSED_ONLINE_FIFO else 0.0))
     l1_input = in_bytes - fifo_input
-    t_l1 = (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
+    t_l1 = (l1_input + non_mac_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / (hw.active_eta_l1 * cfg.l1_bw_bytes)
 
     t_interval: IntervalBound | None = None
     interval_param: str | None = None
@@ -1185,7 +1190,7 @@ def _solve_non_mac_op(
         matrix_cycles,
         elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0,
         ddr_tot / hw.theoretical_peak.ddr_bw_bytes_per_cycle,
-        (l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
+        (l1_input + non_mac_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes) / hw.theoretical_peak.l1_bw_bytes_per_cycle,
     )
     startup = hw.active_vae_startup_cycles if enable_startup and op.engine_hint == EngineType.VAE and not is_view else 0.0
     t_steady = max(t_comp, t_ddr, t_l1, t_overlap_lb)
@@ -1215,20 +1220,20 @@ def _solve_non_mac_op(
     )
 
     ledger = ThreeLevelTrafficLedger(
-        l1_logical_bytes={"Act": in_bytes, "Wgt": norm_weights, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
+        l1_logical_bytes={"Act": in_bytes, "Wgt": non_mac_weights, "Out": out_bytes, "KV": 0.0, "Scale": 0.0},
         l3_phys_mem_rd_bytes={
-            "DDR": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": 0.0},
-            "L1": {"Act": l1_input, "Wgt": norm_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
+            "DDR": {"Act": ddr_rd - non_mac_weights, "Wgt": non_mac_weights, "Out": 0.0},
+            "L1": {"Act": l1_input, "Wgt": non_mac_weights, "Out": ddr_wr, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_phys_mem_wr_bytes={
             "DDR": {"Act": 0.0, "Wgt": 0.0, "Out": ddr_wr},
-            "L1": {"Act": ddr_rd - norm_weights, "Wgt": norm_weights, "Out": out_bytes, "Reduction": reduction_bytes},
+            "L1": {"Act": ddr_rd - non_mac_weights, "Wgt": non_mac_weights, "Out": out_bytes, "Reduction": reduction_bytes},
             "L0": {"Act": 0.0, "Wgt": 0.0, "Out": 0.0},
         },
         l3_reconciliation_terms={
             "DDR": {
-                "fused_elim": (in_bytes + norm_weights - ddr_rd) + (out_bytes - ddr_wr),
+                "fused_elim": (in_bytes + non_mac_weights - ddr_rd) + (out_bytes - ddr_wr),
                 "cache_hit": 0.0,
                 "reload": 0.0,
                 "pad_align": 0.0,
@@ -1237,7 +1242,7 @@ def _solve_non_mac_op(
         },
         l4_link_bytes={
             "DDR": ddr_tot,
-            "L1": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+            "L1": l1_input + non_mac_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
             "L1_to_L0": 0.0,
             "Online_FIFO": fifo_input,
         },
@@ -1289,12 +1294,12 @@ def _solve_non_mac_op(
         evidence_ids={"total_cycles": ev_tot.evidence_id},
     )
     mandatory_ddr_non_mac = ((in_bytes if is_external_input else historical_kv)
-                             + norm_weights + (out_bytes if is_external_output else kv_write))
+                             + non_mac_weights + (out_bytes if is_external_output else kv_write))
     res_work = {
         "compute_cycles": max(elems / peak_rate if op.engine_hint == EngineType.VAE else 0.0, matrix_cycles),
         "useful_matrix_cycles": matrix_cycles,
         "ddr_bytes": ddr_tot,
-        "l1_bytes": l1_input + norm_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
+        "l1_bytes": l1_input + non_mac_weights + out_bytes + ddr_rd + ddr_wr + 2 * reduction_bytes,
         "l0_mdma_bytes": 0.0,
         "mandatory_ddr_bytes": mandatory_ddr_non_mac,
     }

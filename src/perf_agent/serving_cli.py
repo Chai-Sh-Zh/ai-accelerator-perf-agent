@@ -14,6 +14,10 @@ def register_parser(sub: argparse._SubParsersAction) -> None:
     serve = sub.add_parser("serve", help="Evaluate an explicit Level 2 arrival, KV and scheduler scenario")
     serve.add_argument("--input", type=Path, required=True)
     serve.add_argument("--out-dir", type=Path, required=True)
+    add_ingest_parser(sub)
+
+
+def add_ingest_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
     ingest = sub.add_parser("ingest-model", help="Inspect HF/Safetensors or ONNX with optional safe MatMul lowering")
     ingest.add_argument("--format", choices=("hf", "onnx"), required=True)
     ingest.add_argument("--input", type=Path, required=True)
@@ -30,6 +34,7 @@ def register_parser(sub: argparse._SubParsersAction) -> None:
                         help="Bind an ONNX symbolic dimension, repeatable")
     ingest.add_argument("--vae-elem-per-cycle-per-slice", type=int,
                         help="Explicit VAE element-rate assumption in [1, 64]")
+    return ingest
 
 
 def _write_bundle(out: Path, artifacts: dict[str, object]) -> None:
@@ -42,7 +47,7 @@ def _write_bundle(out: Path, artifacts: dict[str, object]) -> None:
     (out / "artifact_manifest.json").write_text(canonical_json(hashes), encoding="utf-8")
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, *, replay_command_override: str | None = None) -> int:
     try:
         if args.command == "serve":
             from perf_agent.engine.serving_level2 import ServingScenario, simulate_serving
@@ -71,13 +76,13 @@ def run(args: argparse.Namespace) -> int:
 
         if args.predict and not args.lower:
             raise ValueError("--predict requires --lower")
+        if args.vae_elem_per_cycle_per_slice is not None and not 1 <= args.vae_elem_per_cycle_per_slice <= 64:
+            raise ValueError("--vae-elem-per-cycle-per-slice must be in [1,64]")
         if args.format == "hf":
             if args.hf_mlp_prefix is not None and args.weight is not None:
                 raise ValueError("Choose one HF lowering selection")
-            if args.hf_mlp_prefix is None and args.dim:
+            if args.dim:
                 raise ValueError("--dim is ONNX-specific")
-            if args.vae_elem_per_cycle_per_slice is not None and not 1 <= args.vae_elem_per_cycle_per_slice <= 64:
-                raise ValueError("--vae-elem-per-cycle-per-slice must be in [1,64]")
             inventory = inspect_hf_snapshot(args.input, hf_inspect=args.hf_inspect,
                                              expected_config_hash=args.expected_config_hash,
                                              expected_metadata_hash=args.expected_metadata_hash)
@@ -146,7 +151,7 @@ def run(args: argparse.Namespace) -> int:
                 prediction = run_perf_analysis(
                     workload=workload, hw=hw, mapping=mapping, run_mode=RunMode.SCENARIO,
                     assumption_overrides=overrides,
-                    output_dir=args.out_dir / "prediction", replay_command=shlex.join(replay),
+                    output_dir=args.out_dir / "prediction", replay_command=replay_command_override or shlex.join(replay),
                 )
                 verdict = prediction.result.result_verdict.value
                 artifacts["prediction.json"] = prediction.result

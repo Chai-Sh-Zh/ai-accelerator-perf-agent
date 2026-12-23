@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import re
@@ -92,12 +93,13 @@ class Trace:
 
 
 def read_rows(path: Path, *, integer: tuple[str, ...], numeric: tuple[str, ...] = (),
-              arrays: tuple[str, ...] = ()) -> list[dict]:
-    """CSV encodes arrays as JSON cells. JSON and Parquet use typed lists."""
+              arrays: tuple[str, ...] = (), snapshot: bytes | None = None) -> list[dict]:
+    """Read the file or a caller's hashed byte snapshot, using its suffix for the encoding."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == '.csv':
-        with path.open(encoding='utf-8-sig', newline='') as stream:
+        with (path.open(encoding='utf-8-sig', newline='') if snapshot is None
+              else io.StringIO(snapshot.decode('utf-8-sig'), newline='')) as stream:
             reader = csv.DictReader(stream)
             if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
                 raise ValueError('Missing or duplicate CSV columns')
@@ -115,13 +117,13 @@ def read_rows(path: Path, *, integer: tuple[str, ...], numeric: tuple[str, ...] 
                         row[key] = json.loads(row[key])
                 rows.append(row)
     elif suffix == '.json':
-        rows = json.loads(path.read_text(encoding='utf-8'))
+        rows = json.loads(path.read_text(encoding='utf-8') if snapshot is None else snapshot.decode('utf-8'))
     elif suffix == '.parquet':
         try:
             import pyarrow.parquet as pq
         except ImportError as exc:
             raise ValueError('Reading Parquet requires pyarrow') from exc
-        rows = pq.read_table(path, use_threads=False).to_pylist()
+        rows = pq.read_table(path if snapshot is None else io.BytesIO(snapshot), use_threads=False).to_pylist()
     else:
         raise ValueError('Expected a .json, .csv or .parquet file')
     if not isinstance(rows, list) or not rows or any(not isinstance(row, dict) for row in rows):
@@ -129,10 +131,10 @@ def read_rows(path: Path, *, integer: tuple[str, ...], numeric: tuple[str, ...] 
     return rows
 
 
-def load_traces(path: Path) -> tuple[Trace, ...]:
+def load_traces(path: Path, *, snapshot: bytes | None = None) -> tuple[Trace, ...]:
     rows = read_rows(path, integer=('size', 'tier', 'transfer_bytes', 'outstanding'),
                      numeric=('clock_ghz', 'predicted_cycles', 'device_cycles', 'wall_us', 'host_launch_us'),
-                     arrays=('replay_cycles',))
+                     arrays=('replay_cycles',), snapshot=snapshot)
     traces = []
     allowed = {f.name for f in fields(Trace)}
     for index, row in enumerate(rows, 1):
