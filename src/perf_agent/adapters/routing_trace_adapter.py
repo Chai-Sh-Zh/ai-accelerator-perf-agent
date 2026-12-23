@@ -28,6 +28,19 @@ def _token_histogram(choices: tuple[tuple[int, ...], ...], tokens: int) -> tuple
     return tuple(counts)
 
 
+def validate_sample_metadata(*, dataset_id: str, sample_id: str, source: str, split: str,
+                             batch: int, sequence: int, past: int) -> None:
+    """Validate common capture and file-import fields before collecting any routing data."""
+    if any(not isinstance(key, str) or not key.strip() for key in (dataset_id, sample_id)):
+        raise ValueError('Routing requires dataset_id and sample_id')
+    if source not in ('inference', 'synthetic') or split not in ('train', 'validation', 'test'):
+        raise ValueError('Declare inference/synthetic and train/validation/test split')
+    if any(type(n) is not int for n in (batch, sequence, past)):
+        raise ValueError('Expected integer dimensions and indices')
+    if min(batch, sequence) < 1 or past < 0 or sequence + past > 524288 or (past and sequence != 1):
+        raise ValueError('Expected full prefill or a single decode step')
+
+
 @dataclass(frozen=True)
 class LayerRoute:
     model_id: str
@@ -50,16 +63,10 @@ class LayerRoute:
         t = load_minicpm5_topology()
         if self.model_id != MINICPM5_SOURCE.split(':')[0] or self.config_hash != t.config_hash:
             raise ValueError('Routing belongs to another model or topology')
-        if any(not isinstance(key, str) or not key.strip() for key in (self.dataset_id, self.sample_id)):
-            raise ValueError('Routing requires dataset_id and sample_id')
-        if self.source not in ('inference', 'synthetic') or self.split not in ('train', 'validation', 'test'):
-            raise ValueError('Declare inference/synthetic and train/validation/test split')
-        if any(type(n) is not int for n in (self.batch, self.sequence, self.past, self.layer, self.top_k)):
+        validate_sample_metadata(dataset_id=self.dataset_id, sample_id=self.sample_id, source=self.source,
+                                 split=self.split, batch=self.batch, sequence=self.sequence, past=self.past)
+        if any(type(n) is not int for n in (self.layer, self.top_k)):
             raise ValueError('Expected integer dimensions and indices')
-        if min(self.batch, self.sequence) < 1 or self.past < 0 or self.sequence + self.past > 524288 or (
-            self.past and self.sequence != 1
-        ):
-            raise ValueError('Expected full prefill or a single decode step')
         if not 1 <= self.layer < t.layers or self.layer_type != 'moe' or self.top_k != t.top_k:
             raise ValueError('Expected MiniCPM5 MoE layers 1..27 with top_k=16')
         tokens = self.batch * self.sequence

@@ -2,9 +2,9 @@
 
 ## Repository baseline and completion judgment
 
-The comparison follows ai-accelerator-perf-agent-final-solution.md dated 2026-12-18, especially §§8.1–8.2.
+The comparison follows ai-accelerator-perf-agent-final-solution.md with compilation date 2026-12-14, especially §§8.1–8.2.
 
-The requested /cursor store location was unavailable in this workspace. The comparison used the same-named local 2026-12-18 copy with SHA-256 `4eecf30be6e4b2ecdc42f270149cdfc0ce3e2db45af432a395762dfe45e3eb41`.
+The requested `/cursor/stores/bc-988c8ba3-c83c-439a-9c16-b3be7ef44a0d/docs/ai-accelerator-perf-agent-final-solution.md` was located in the matching local Cursor agent store. Its SHA-256 is `16cf27e93d3d9d599db678ce7c56c9ac6895e63c75d96e5b145258147b10a2be`. The previously found workspace copy differs in 11 lines. The differences change the stated Python floor and schema and dependency description, plus the Phase 1A directory wording. Phase 2, Phase 3 and §8.2 are identical between the two copies. The implementation supports the requested Python `3.10+` floor through `pyproject.toml` and uses the checked-in frozen dataclass IR and JSON Schema validator.
 
 M1a/M1b was delivered at 8a62c60e0192bad854bccc47b129e0208adc5905. M2/M3 tooling was added at 847403a8613eacee817601b1f35210b10840e51f. This follow-up began against GitHub main 8f2427862103b1953d45ed63e48d419cd991e044, which already contained DES, sweep, calibration, routing, serving, model ingestion and bounded compiler import.
 
@@ -18,7 +18,7 @@ Phase 2 has its principal software paths and local functional and timing evidenc
 | M2 DES, scan and reports | 56-point grid, task-level resource DES, memoization, all-segment Gantt, JSON/Parquet, cache and counters | Approved Tier 1 parameters now reach the sweep before cache lookup. Scope and version are shown in metadata and offline HTML. Cold/warm artifact identity and invariant physical bounds are regression-tested | Dense plus representative MoE ×27 and sequential chunk/step barriers remain explicit assumptions. No independent microarchitecture timing validation |
 | M2 state machine and Tier 1 readiness | Eight states, bounded retries, HITL input and trace adapters | Twelve deterministic acceptance paths cover all prescribed terminal outcomes | Frozen hardware TBD parameters still require the owners' specifications or independent measurements |
 | M3 trace calibration | Normalization, eight-step diagnosis, immutable versions, Tier 1 fits and Tier 3/4 correction-chain checks | The CLI verifies input bytes before fitting and reports both raw and normalized digests. Calibrated run and routing manifests replay from an explicitly supplied content-addressed record, copied into each process's isolated store | Tier 1 ≤2%, Tier 3 MAPE ≤10%, Tier 4 MAPE ≤15% have no independent validation dataset here |
-| M3 routing | Complete 27-layer histograms, bias, source/split provenance, per-layer grouped GEMM | Optional per-token top-k choices derive and cross-check histograms. Input bytes are hashed and parsed from one snapshot. Captured/theoretical full-graph DES, active routed weights and alignment waste are exported. Synthetic exports retain token choices | Real evaluation-set routes and bias are absent. Fixed 56-point grid keeps theoretical routing. The DES comparison uses analytical durations |
+| M3 routing | Complete 27-layer histograms, bias, source/split provenance, per-layer grouped GEMM | Inference hooks and direct callbacks record each token's selected experts and bias. Import derives or checks histograms from a hashed snapshot. Captured and theoretical graph DES, active routed weights and alignment waste are exported | Module stubs validate the interface. The actual model gate layout, evaluation-set routes and bias remain unverified. The 56-point grid keeps theoretical routing and analytical durations |
 | M3 compiler | Pinned BF16 single-slice L1/DDR stream import and context assertions | A manifest plus explicit WorkloadIR generates schema-validated WorkloadIR/MappingIR sidecars. Topology, exact edges, parameter closure, M/N/K, buffer addresses and payload bytes are checked. Twenty-five tests and 31 subtests passed | Always PARTIAL. Only slice 0, batch-1 BF16 MatMul graphs within the supported stream contract. Outer tiling, four-slice placement and runtime ESU evidence remain absent |
 | M3 serving and model input | Seeded finite-trace batching, queue/KV/prefix metrics, P95/P99, HF projection/SwiGLU and ONNX subset | ONNX adds shared-weight rank-3 MatMul and supported channel bias. Five-process auditor accepts explicit HF/ONNX inputs with matching hashes | Arbitrary Transformer/ONNX lowering, production arrivals and independent device timing remain open. HF metadata hashes exclude weight payloads |
 | M3 replay | Bounded q_gate_proj and named MiniCPM5 process replays | All 264 MiniCPM5 cases passed five processes each (1,320 runs). All seven artifacts and the RunManifest matched the corresponding source hashes. The separate q_gate_proj bundle passed five processes. Routing, calibration and model inputs have additional synthetic regressions | All 230,736 source operators in the frozen matrix were extrapolated. Hardware accuracy requires independent validation |
@@ -27,9 +27,11 @@ Phase 2 has its principal software paths and local functional and timing evidenc
 
 ### Integrated regression
 
-On 2026-12-23, the final integrated run used the pinned `ARCH_MODEL_DIR` and passed 234 tests and 275 subtests in 422.48 seconds. It deselected three long-running inventory tests in `tests/test_minicpm5.py`. Ruff, compileall and Git diff checks passed.
+On 2026-12-23, the final integrated run used the pinned `ARCH_MODEL_DIR` and passed 239 tests and 296 subtests in 425.87 seconds. It included the inference capture extension and deselected three long-running inventory tests in `tests/test_minicpm5.py`. Ruff, compileall and Git diff checks passed.
 
 The earlier full-suite process started before this follow-up was complete. It passed 211 tests and 245 subtests with three skips in 5,247.65 seconds. It included `test_delivery_determinism`, `test_inventory_forwards_loaded_hardware` and `test_cli_diagnostic_manifest_and_layout`. These two regressions overlap and cover different revisions. The separate [five-process inventory audit](replay-audit.md) checked all 264 MiniCPM5 source bundles.
+
+The inference capture extension was exercised with synthetic gate and tensor stubs. The environment has no PyTorch or actual MiniCPM5 runtime. It also has no Python 3.10 interpreter, so the declared compatibility floor was not separately executed. Regression runs used CPython 3.11.18.
 
 ### Hardware references
 
