@@ -21,9 +21,11 @@ Use `RoutingCapture` in the model's inference environment. It has no PyTorch
 dependency. Provide a mapping from layer numbers 1 through 27 to distinct
 router modules with `register_forward_hook`. For the pinned model revision,
 identify the field containing the actual selected expert IDs and the field
-holding the 160 original bias values. The example assumes the gate returns a
-dictionary with a `selected_ids` key and exposes `e_score_correction_bias`.
-Adapt the two selectors to the verified runtime layout.
+holding the 160 original bias values. The example follows the
+[Transformers implementation at e5d511e](https://github.com/huggingface/transformers/blob/e5d511e9d40edde214429a059790bc6256da6a6c/src/transformers/models/minicpm5_moe/modeling_minicpm5_moe.py).
+`MiniCPM5MoeTopkRouter.forward` returns logits, weights and selected expert IDs,
+in that order. A causal-LM instance exposes routers as
+`model.model.layers[layer].mlp.gate` for layers 1 through 27.
 
 ```python
 from pathlib import Path
@@ -33,7 +35,7 @@ def collect_prefill(gates, run_forward, *, batch, sequence, dataset_id, sample_i
     capture = RoutingCapture(dataset_id=dataset_id, source="inference")
     with capture.hooks(
         gates,
-        selected_experts=lambda output: output["selected_ids"],
+        selected_experts=lambda output: output[2],
         correction_bias=lambda gate: gate.e_score_correction_bias,
     ):
         with capture.sample(sample_id=sample_id, split="test", batch=batch, sequence=sequence):
@@ -57,7 +59,40 @@ dataset revision and selectors with the collection evidence. Hooks may synchroni
 device tensors to the host, so collect latency measurements separately.
 
 Synthetic module and tensor stubs exercise the interface, export and CLI import.
-The actual model's gate layout and evaluation-set routes still need validation.
+The public source layout has been inspected. End-to-end execution with the
+actual model and evaluation-set routing collection remain unverified.
+
+## Official checkpoint bias
+
+The official checkpoint at revision `060a32668a2363f99451509bac436c103e7c5268`
+contains all 27 bias tensors as F32[160] in its sixth Safetensors shard. The
+69,280-byte prefix includes the full tensor header and all 17,280 bias bytes.
+The remaining weights are outside this audit. Retrieve just these inputs and
+run the offline checker.
+
+```sh
+root=runs/official-minicpm5-bias
+base=https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B/resolve/060a32668a2363f99451509bac436c103e7c5268
+mkdir -p "$root"
+curl -fL "$base/config.json" -o "$root/config.json"
+curl -fL "$base/model.safetensors.index.json" -o "$root/model.safetensors.index.json"
+curl -fL --max-filesize 69280 -r 0-69279 \
+  "$base/model-00005-of-00006.safetensors" -o "$root/bias-prefix.bin"
+python -m perf_agent.audit_harness.minicpm5_bias \
+  --snapshot "$root" --shard "$root/bias-prefix.bin" > "$root/bias-audit.json"
+```
+
+The checker pins the config, index and selected prefix byte hashes and reports
+each layer's statistics and bias-payload digest. It also accepts a full local
+snapshot, without `--shard`. Add `--routing-input route-captures.json` to check
+every captured bias vector against the corresponding checkpoint layer.
+
+The official data audit passed on 2026-12-23. Across 4,320 values, the minimum
+was 168.40872192382812, maximum 279.2791748046875, mean 236.3835304260254 and
+median 242.10079956054688. No values were zero. The 69,280-byte prefix SHA-256
+was `5d9312928de3d4ec2f9446c97e5103d87c03c8976e500663c2f31e2782adb4d9`.
+Matching static bias vectors establishes checkpoint consistency. Real routing
+frequencies still require inference on the selected evaluation set.
 
 ## Outputs and prediction scope
 

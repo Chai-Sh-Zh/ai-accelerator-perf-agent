@@ -5,7 +5,7 @@
 - [x] M3 trace/calibration framework and Tier 1 application; preserve configured_spec.
 - [x] Per-layer route import and grouped-GEMM padding with provenance.
 - [x] Restricted compiler stream import, model metadata ingestion and Level 2 finite trace serving.
-- [x] Final integrated broad tests, lint, compile and diff checks (239 passed, 3 deselected, 296 subtests with pinned ARCH_MODEL_DIR).
+- [x] Final integrated broad tests, lint, compile and diff checks (243 passed, 3 deselected, 304 subtests with pinned ARCH_MODEL_DIR).
 - [ ] Capture independent RTL/silicon performance and production route evidence for Tier 1/3/4 acceptance.
 - [ ] Complete full graph compiler MappingIR integration.
 - [x] Initial delivery pushed at 847403a.
@@ -28,6 +28,7 @@
 - [x] Parse profiler inputs from a single hashed byte snapshot, validate the optional expected digest and retain equivalent normalized dataset and calibration versions across JSON/CSV/Parquet.
 - [x] Derive and validate histograms from per-token distinct top-k choices. Export per-layer active weights, alignment waste and captured/theoretical full-graph DES comparisons.
 - [x] Provide explicit inference hooks and direct per-layer callbacks with complete-forward validation, cleanup and lossless bias export. Exercise the capture-to-CLI path with module stubs.
+- [x] Inspect the pinned official router output layout and audit all 4,320 checkpoint bias values from a 69,280-byte range. Add offline per-layer checkpoint/capture comparison and malformed-input tests.
 - [x] Preserve token choices through synthetic Zipf export and independently replay the theoretical comparison bundle.
 - [x] Bind supported single-slice BF16 descriptor graphs to explicit schema-validated WorkloadIR and MappingIR with topology, shape, address and edge checks. Keep production completeness PARTIAL.
 - [x] Support shared-weight rank-3 ONNX MatMul and documented channel-bias forms, including bias traffic and physical bounds.

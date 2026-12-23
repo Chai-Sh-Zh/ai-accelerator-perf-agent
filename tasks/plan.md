@@ -27,7 +27,7 @@ Baseline `8a62c60e0192bad854bccc47b129e0208adc5905` is M1a/M1b. This checklist t
 
 ## Verification and delivery
 
-- [x] Complete the integrated regression against the pinned ARCH_MODEL_DIR (239 passed, 3 deselected, 296 subtests). The three long inventory tests passed in an earlier full-suite process. Ruff, compileall and diff checks passed.
+- [x] Complete the integrated regression against the pinned ARCH_MODEL_DIR (243 passed, 3 deselected, 304 subtests). The three long inventory tests passed in an earlier full-suite process. Ruff, compileall and diff checks passed.
 - [x] Record Tier 0 reference alignment and frozen hw_cfg integrity separately from silicon evidence.
 - [ ] Receive independent RTL/silicon profiles and real MiniCPM5 evaluation-set route captures before accuracy acceptance.
 - [x] The initial delivery was pushed as 847403a on main.
@@ -48,7 +48,7 @@ Source spec ai-accelerator-perf-agent-final-solution.md §§3, 5, 7 and 8. Indep
 The remaining software work is split into independently verifiable increments.
 
 1. Validate per-token top-k choices, derive conserved layer histograms and preserve the input byte digest. Run the captured and theoretical graphs through the existing full-graph coarse DES adapter. Check differing layer assignments and prediction replay arguments with focused routing tests.
-   The inference integration also supports explicit router hooks and direct per-layer callbacks with complete-forward validation, automatic hook cleanup and lossless bias export. Actual model integration remains unverified without its runtime.
+   The inference integration also supports explicit router hooks and direct per-layer callbacks with complete-forward validation, automatic hook cleanup and lossless bias export. The offline checker verified the official checkpoint's 27 bias vectors and supports per-layer comparison with captures. Actual model integration remains unverified without its runtime.
 2. Extend the restricted compiler manifest contract into an explicitly bound WorkloadIR and MappingIR path where descriptor evidence supports it. Reject unsupported semantic or slice mappings. Verify positive and negative compiler fixtures.
 3. Extend ONNX lowering to shared-weight batched MatMul and documented pointwise broadcasting. Preserve unsupported-input diagnostics and verify prediction with synthetic graphs.
 4. Harden replay evidence correspondence and process isolation. Verify five independent q_gate_proj runs, then audit all 264 MiniCPM5 slices with five independent processes each. The full 1,320-run audit and saved-report recheck passed.
